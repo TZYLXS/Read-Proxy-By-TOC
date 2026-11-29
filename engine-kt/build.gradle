@@ -1,0 +1,73 @@
+plugins {
+    id 'org.jetbrains.kotlin.jvm' version '1.9.20'
+    id 'application'
+}
+
+group = 'fnparse'
+version = '1.1.0'
+
+repositories {
+    mavenCentral()
+}
+
+sourceSets {
+    // ICU 编码检测（yuedu-pro lib/icu4j）是纯 Java，先于 Kotlin 编译
+    icu4j {
+        java.srcDirs = ['src/icu4j/java']
+    }
+    main {
+        java.srcDirs = []
+        kotlin.srcDirs = ['src/main/kotlin']
+        compileClasspath += sourceSets.icu4j.output
+        runtimeClasspath += sourceSets.icu4j.output
+    }
+}
+
+dependencies {
+    implementation 'org.jetbrains.kotlin:kotlin-stdlib:1.9.20'
+    implementation 'org.jsoup:jsoup:1.16.2'
+    implementation 'com.google.code.gson:gson:2.10.1'
+    implementation 'com.jayway.jsonpath:json-path:2.8.0'
+    implementation 'cn.wanghaomiao:JsoupXpath:2.5.3'
+    implementation 'org.apache.commons:commons-text:1.11.0'
+    implementation 'org.mozilla:rhino:1.7.14'
+    // 书源 JS 里的 java.t2s/s2t（与 Legado 同款 quick-transfer 简繁转换）
+    implementation 'com.github.liuyueyi:quick-transfer-core:0.2.4'
+}
+
+java {
+    toolchain { languageVersion = JavaLanguageVersion.of(17) }
+}
+
+kotlin {
+    jvmToolchain(17)
+}
+
+application {
+    mainClass = 'fnparse.MainKt'
+    // Rhino 在 JDK17 强封装下初始化 JavaMembers 需要开放 java.base 的反射权限，
+    // 否则书源里的 `<js>` 规则（java.md5Encode 等）会报 Could not initialize class JavaMembers
+    applicationDefaultJvmArgs = [
+        '-Dfile.encoding=UTF-8',
+        '--add-opens=java.base/java.lang=ALL-UNNAMED',
+        '--add-opens=java.base/java.util=ALL-UNNAMED',
+        '--add-opens=java.base/java.lang.reflect=ALL-UNNAMED',
+        '--add-opens=java.base/java.text=ALL-UNNAMED'
+    ]
+}
+
+tasks.named('compileKotlin') {
+    dependsOn tasks.named('compileIcu4jJava')
+}
+
+tasks.named('compileJava') {
+    enabled = false
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+tasks.named('jar') {
+    from sourceSets.icu4j.output
+}

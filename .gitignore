@@ -1,0 +1,33 @@
+# 构建产物
+build/
+build-ui/
+dist/
+out/
+*.exe
+*.dll
+*.zip
+*.7z
+
+# Gradle
+.gradle/
+!gradle/wrapper/gradle-wrapper.jar
+
+# IDE
+.idea/
+*.iml
+.vscode/
+.vs/
+
+# 运行时数据（一律不入库）
+engine/config/config.json
+engine/data/
+cache/
+*.nb
+*.nb.part
+*.nb.part.json
+*.log
+
+# 系统文件
+Thumbs.db
+desktop.ini
+.DS_Store

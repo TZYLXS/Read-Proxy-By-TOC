@@ -1,0 +1,27 @@
+{
+  "server": "",
+  "token": "",
+  "deviceName": "Win-ReadProxy",
+  "listener": "127.0.0.1:8790",
+  "workers": 3,
+  "pollWait": 20,
+  "partMaxMB": 2,
+  "cacheDir": "",
+  "logLevel": "info",
+  "toggles": {
+    "tre": true,
+    "toc": true,
+    "bridge": true,
+    "autoSource": true
+  },
+  "claimTypes": [
+    "bookinfo",
+    "cover",
+    "intro",
+    "toc",
+    "content",
+    "search",
+    "ebook-parse",
+    "ebook-chapter"
+  ]
+}

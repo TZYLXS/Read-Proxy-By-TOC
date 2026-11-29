@@ -1,0 +1,7 @@
+<RCC>
+  <qresource prefix="/">
+    <file>theme.qss</file>
+    <file>assets/logo96.png</file>
+    <file>assets/fnparse.ico</file>
+  </qresource>
+</RCC>
