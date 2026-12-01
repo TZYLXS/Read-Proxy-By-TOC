@@ -49,10 +49,12 @@ int main(int argc, char *argv[])
     }
 
     MainWindow w;
-    w.show();
+    QStringList args = app.arguments();
+    // 默认窗口最大化（有标题栏、可最小化）；自检截图模式(--shot)走普通窗口
+    if (args.contains("--shot")) w.show();
+    else w.showMaximized();
 
     // 自检：--shot <png> 渲染窗口截图后退出（可配合 QT_QPA_PLATFORM=offscreen）
-    QStringList args = app.arguments();
     {
         QFile tf(QDir::tempPath() + "/fnparsedash-boot.log");
         if (tf.open(QIODevice::WriteOnly | QIODevice::Text))
@@ -61,13 +63,21 @@ int main(int argc, char *argv[])
     int si = args.indexOf("--shot");
     if (si >= 0 && si + 1 < args.size()) {
         QString out = args.at(si + 1);
-        QTimer::singleShot(6000, &app, [&w, out, &app]() {
+        const bool shotSettings = args.contains("--shot-settings");
+        if (shotSettings) {
+            QTimer::singleShot(1500, &w, [&w]() {
+                QMetaObject::invokeMethod(&w, "openSettings", Qt::DirectConnection);
+            });
+        }
+        QTimer::singleShot(shotSettings ? 8000 : 6000, &app, [&w, out, &app]() {
             {
                 QFile mf(out + ".marker");
                 if (mf.open(QIODevice::WriteOnly | QIODevice::Text))
                     mf.write("timer fired\n");
             }
-            QPixmap pm = w.grab();
+            QWidget *target = QApplication::activeWindow();
+            if (!target || !target->isVisible()) target = &w;
+            QPixmap pm = target->grab();
             bool ok = pm.save(out);
             QFile lf(out + ".log");
             if (lf.open(QIODevice::WriteOnly | QIODevice::Text)) {

@@ -59,6 +59,8 @@ ToggleSwitch::ToggleSwitch(const QString &title, const QString &subtitle, const 
     setCursor(Qt::PointingHandCursor);
     setMinimumHeight(60);
     setMaximumHeight(60);
+    // 最小宽度只保证标题区不被完全挤没；左栏窄时靠省略号收尾，而不是把卡片挤出可视区
+    setMinimumWidth(268);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     m_anim = new QPropertyAnimation(this, "knob", this);
     m_anim->setDuration(160);
@@ -101,13 +103,17 @@ void ToggleSwitch::paintEvent(QPaintEvent *)
     f.setBold(true);
     p.setFont(f);
     p.setPen(kText);
-    p.drawText(QRectF(16, 9, width() - 92, 20), Qt::AlignLeft | Qt::AlignVCenter, m_title);
+    // 宽度不够时省略号收尾，标题和右侧开关互不压字
+    const int textW = int(width() - 100);
+    p.drawText(QRectF(16, 9, textW, 20), Qt::AlignLeft | Qt::AlignVCenter,
+               p.fontMetrics().elidedText(m_title, Qt::ElideRight, textW));
 
     f.setPixelSize(10);
     f.setBold(false);
     p.setFont(f);
     p.setPen(isChecked() ? QColor(150, 165, 190) : kMuted);
-    p.drawText(QRectF(16, 30, width() - 92, 16), Qt::AlignLeft | Qt::AlignVCenter, m_subtitle);
+    p.drawText(QRectF(16, 30, textW, 16), Qt::AlignLeft | Qt::AlignVCenter,
+               p.fontMetrics().elidedText(m_subtitle, Qt::ElideRight, textW));
 
     QRectF track(width() - 74, 16, 56, 28);
     QColor trackColor = isChecked() ? m_accent : QColor(36, 49, 77);
@@ -115,7 +121,10 @@ void ToggleSwitch::paintEvent(QPaintEvent *)
     p.setBrush(trackColor);
     p.drawRoundedRect(track, 14, 14);
 
-    qreal knobX = track.x() + 4 + m_knob * (track.width() - 36);
+    // 动画未在跑时以 checked 为准，避免 setChecked 之后 knob 停在旧位置（轨道已变绿、圆钮还在左边）
+    qreal k = m_knob;
+    if (!m_anim || m_anim->state() != QAbstractAnimation::Running) k = isChecked() ? 1.0 : 0.0;
+    qreal knobX = track.x() + 4 + k * (track.width() - 36);
     p.setBrush(QColor(240, 246, 255));
     p.drawEllipse(QRectF(knobX, track.y() + 4, 20, 20));
 }
@@ -204,7 +213,8 @@ void Sparkline::paintEvent(QPaintEvent *)
 
 TypeBars::TypeBars(QWidget *parent) : QWidget(parent)
 {
-    setMinimumHeight(190);
+    setMinimumHeight(200);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
 }
 
 void TypeBars::setData(const QVector<QPair<QString, int>> &d)
@@ -226,7 +236,8 @@ void TypeBars::paintEvent(QPaintEvent *)
     f.setPixelSize(11);
     p.setFont(f);
     p.setPen(kMuted);
-    p.drawText(QRectF(16, 8, 240, 18), Qt::AlignLeft | Qt::AlignVCenter, "任务类型分布（本机已完成）");
+    p.drawText(QRectF(16, 8, qMax<qreal>(40, width() - 32), 18), Qt::AlignLeft | Qt::AlignVCenter,
+               "任务类型分布（本机已完成）");
 
     if (m_d.isEmpty()) {
         p.setPen(QColor(94, 108, 132));
@@ -235,18 +246,25 @@ void TypeBars::paintEvent(QPaintEvent *)
     }
     int maxV = 1;
     for (const auto &kv : m_d) maxV = qMax(maxV, kv.second);
-    int rows = m_d.size();
-    qreal rowH = qMin<qreal>(34, (height() - 46) / qMax(1, rows));
+    const int rows = m_d.size();
+    // 自适应列宽：标签区最多占 32%，条形吃掉剩余宽度，数字固定右侧 44px，不再互相压字
+    const qreal pad = 14;
+    const qreal labelW = qBound<qreal>(56, (width() - pad * 2) * 0.32, 84);
+    const qreal numW = 44;
+    const qreal barX = pad + labelW + 10;
+    const qreal barW = qMax<qreal>(24, width() - barX - numW - pad);
+    const qreal rowH = qMin<qreal>(32, (height() - 46) / qMax(1, rows));
     static const QColor accents[] = {
         QColor(56, 225, 255), QColor(126, 231, 135), QColor(255, 196, 92),
         QColor(186, 146, 255), QColor(255, 107, 129), QColor(90, 200, 250)
     };
     for (int i = 0; i < rows; ++i) {
         qreal y = 34 + i * rowH;
-        QRectF labelRect(14, y, 78, rowH);
-        QRectF barRect(96, y + rowH * 0.25, width() - 150, rowH * 0.5);
+        QRectF labelRect(pad, y, labelW, rowH);
+        QRectF barRect(barX, y + rowH * 0.25, barW, rowH * 0.5);
         p.setPen(kText);
-        p.drawText(labelRect, Qt::AlignLeft | Qt::AlignVCenter, m_d[i].first);
+        p.drawText(labelRect, Qt::AlignLeft | Qt::AlignVCenter,
+                   p.fontMetrics().elidedText(m_d[i].first, Qt::ElideRight, int(labelW)));
         p.setPen(Qt::NoPen);
         p.setBrush(QColor(26, 38, 62));
         p.drawRoundedRect(barRect, 5, 5);
@@ -254,7 +272,7 @@ void TypeBars::paintEvent(QPaintEvent *)
         p.setBrush(accents[i % 6]);
         p.drawRoundedRect(QRectF(barRect.x(), barRect.y(), qMax<qreal>(4, w), barRect.height()), 5, 5);
         p.setPen(kMuted);
-        p.drawText(QRectF(width() - 50, y, 40, rowH), Qt::AlignRight | Qt::AlignVCenter,
+        p.drawText(QRectF(width() - numW - pad, y, numW, rowH), Qt::AlignRight | Qt::AlignVCenter,
                    QString::number(m_d[i].second));
     }
 }

@@ -17,7 +17,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
-val VERSION = "1.1.7-win64-kt"
+val VERSION = "1.3.5-win64-kt"
 val GSON: Gson = GsonBuilder().disableHtmlEscaping().serializeNulls().create()
 
 fun nowMs() = System.currentTimeMillis()
@@ -54,7 +54,11 @@ data class Config(
     var benchMs: Int = 900,
     var fullFetch: Boolean = true,
     var fullWorkers: Int = 4,
-    var cacheQuotaGB: Int = 32
+    var cacheQuotaGB: Int = 32,
+    // md 转换完成后自动上传服务端（默认开：转完即传，不再需要手动点上传）
+    var autoMdUpload: Boolean = true,
+    // 整本 .nb 抓完后自动转 md（默认开：下完即转，转完即传）
+    var autoNb2Md: Boolean = true
 ) {
     fun normalize() {
         server = server.trim()
@@ -70,7 +74,16 @@ data class Config(
         fullWorkers = fullWorkers.coerceIn(1, 8)
         cacheQuotaGB = cacheQuotaGB.coerceIn(1, 512)
         if (claimTypes.isEmpty()) claimTypes = Config().claimTypes
-        if (deviceName.isBlank()) deviceName = "Win-" + (runCatching { InetAddress.getLocalHost().hostName }.getOrNull() ?: "windows")
+        if (deviceName.isBlank()) {
+            val osName = (System.getProperty("os.name") ?: "").lowercase()
+            val tag = when {
+                osName.contains("linux") -> "Linux"
+                osName.contains("mac") -> "macOS"
+                else -> "Win"
+            }
+            val host = runCatching { InetAddress.getLocalHost().hostName }.getOrNull() ?: "device"
+            deviceName = "$tag-$host"
+        }
     }
 
     fun allowed(type: String): Boolean {
@@ -104,24 +117,52 @@ data class Config(
         "benchMs" to benchMs,
         "fullFetch" to fullFetch,
         "fullWorkers" to fullWorkers,
-        "cacheQuotaGB" to cacheQuotaGB
+        "cacheQuotaGB" to cacheQuotaGB,
+        "autoMdUpload" to autoMdUpload,
+        "autoNb2Md" to autoNb2Md
     )
 }
 
 fun loadConfig(path: File): Config {
-    val cfg = if (path.exists()) {
-        runCatching { GSON.fromJson(path.readText(), Config::class.java) }.getOrNull() ?: Config()
-    } else Config()
-    cfg.normalize()
-    if (!path.exists()) saveConfig(path, cfg)
-    return cfg
+    fun read(f: File): Config? = runCatching { GSON.fromJson(f.readText(), Config::class.java) }.getOrNull()
+    val tmp = File(path.parentFile, path.name + ".tmp")
+    val onDisk = if (path.exists()) read(path) else null
+    var chosen = onDisk
+    var needSave = !path.exists()
+    if (onDisk == null) {
+        // config.json 缺失或 JSON 损坏 → 用残留 tmp 救回
+        val t = if (tmp.exists()) read(tmp) else null
+        if (t != null) { chosen = t; needSave = true }
+    } else if (tmp.exists() && tmp.lastModified() > path.lastModified() + 60_000L &&
+        onDisk.server.isBlank() && onDisk.token.isBlank()
+    ) {
+        // 旧实现 renameTo 覆盖失败留下的 .tmp 才是最新配置：主配置仍是空的、tmp 明显更新
+        val t = read(tmp)
+        if (t != null && (t.server.isNotBlank() || t.token.isNotBlank())) { chosen = t; needSave = true }
+    }
+    val c = chosen ?: Config()
+    c.normalize()
+    if (needSave) saveConfig(path, c)
+    return c
 }
 
 fun saveConfig(path: File, cfg: Config) {
     path.parentFile?.mkdirs()
+    val text = GSON.toJson(cfg)
     val tmp = File(path.parentFile, path.name + ".tmp")
-    tmp.writeText(GSON.toJson(cfg))
-    tmp.renameTo(path)
+    // Windows 下 File.renameTo 无法覆盖已存在文件（会导致「设置保存不上」），改为直接覆盖写，
+    // 目标被占用时才退化成 临时文件 + REPLACE_EXISTING。
+    val ok = runCatching { path.writeText(text) }.isSuccess
+    if (!ok) {
+        runCatching { tmp.writeText(text) }
+        runCatching {
+            java.nio.file.Files.move(
+                tmp.toPath(), path.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING
+            )
+        }
+    }
+    if (tmp.exists()) runCatching { tmp.delete() }
 }
 
 // ---------------- Logger ----------------
@@ -174,6 +215,9 @@ class Stats {
     @Volatile var serverOK = false
     @Volatile var serverPending = 0
     @Volatile var pollErrors = 0
+
+    /** 服务端鉴权状态（4.0.3 门禁）："" 正常 / "needLogin" 缺令牌 / "lanOnly" 来源被拒 */
+    @Volatile var serverAuth = ""
     val byType = ConcurrentHashMap<String, Int>()
     private val latencies = ArrayDeque<Long>()
     private val events = ArrayDeque<Map<String, Any?>>()
@@ -235,7 +279,8 @@ class Stats {
             "successRate" to rate,
             "timeline" to tl, "events" to evs,
             "devices" to devices,
-            "serverOK" to serverOK, "serverPending" to serverPending,
+            "serverOK" to (serverOK && serverAuth.isEmpty()), "serverPending" to serverPending,
+            "serverAuth" to serverAuth,
             "pollErrors" to pollErrors,
             "uptimeSec" to ((nowMs() - start) / 1000)
         )
@@ -320,4 +365,7 @@ fun parseSources(text: String): List<BookSource> {
 }
 
 fun normalizeSourceKey(u: String): String = u.trim().trimEnd('/').lowercase()
+
+
+
 

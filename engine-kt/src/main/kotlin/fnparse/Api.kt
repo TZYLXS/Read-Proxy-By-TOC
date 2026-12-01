@@ -4,6 +4,7 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
+import java.io.File
 import java.net.InetSocketAddress
 
 class Api(private val engine: Engine) {
@@ -96,6 +97,32 @@ class Api(private val engine: Engine) {
                             .onFailure { json(ex, mapOf("ok" to false, "error" to it.message), 400) }
                     } else json(ex, mapOf("ok" to true, "customCount" to engine.src.customCount(), "items" to engine.src.summary(200).filter { (it["custom"] as Boolean) }))
                 }
+                path == "/api/win/local/import" -> localImport(ex)
+                path == "/api/win/local/clear" -> localClear(ex)
+                path == "/api/win/tombstone" -> tombstoneApi(ex)
+                path == "/api/win/nb" -> json(ex, mapOf(
+                    "ok" to true,
+                    "dir" to File(engine.cfg.cacheDir, "nb").absolutePath,
+                    "items" to engine.cache.listNb()
+                ))
+                path == "/api/win/nb2md" -> nb2md(ex)
+                path == "/api/win/tre/health" -> json(ex, TreClient.health())
+                path == "/api/win/tre/status" -> {
+                    val q = parseQuery(ex.requestURI.query ?: "")
+                    val sha = (q["sha1"] ?: "").lowercase()
+                    val st = TreClient.status(sha)
+                    if (st == null) json(ex, mapOf("ok" to false, "error" to "没有这个任务"), 404)
+                    else json(ex, st)
+                }
+                path == "/api/win/tre/parse" -> {
+                    if (ex.requestMethod != "POST") {
+                        json(ex, mapOf("ok" to false, "error" to "需要 POST"), 405)
+                    } else {
+                        val o = runCatching { JsonParser.parseString(readBody(ex)).asJsonObject }.getOrNull()
+                        if (o == null) json(ex, mapOf("ok" to false, "error" to "请求 JSON 错误"), 400)
+                        else json(ex, TreClient.submit(engine, o))
+                    }
+                }
                 path == "/api/win/probe" -> {
                     runCatching { engine.cl.bus() }
                         .onSuccess { json(ex, mapOf("ok" to true, "pending" to it.get("pending"), "devices" to it.get("devices"))) }
@@ -138,10 +165,119 @@ class Api(private val engine: Engine) {
             "config" to cfg.publicMap(),
             "stats" to engine.st.snapshot(),
             "bench" to engine.bench,
-            "cache" to mapOf("nb" to engine.cache.nbStats(cfg.cacheQuotaGB), "runtime" to engine.rt.toMap()),
+            "cache" to mapOf(
+                "nb" to engine.cache.nbStats(cfg.cacheQuotaGB),
+                "md" to engine.cache.mdStats(),
+                "runtime" to engine.rt.toMap()
+            ),
+            "progress" to engine.progSnapshot(),
+            "local" to mapOf(
+                "dataDir" to engine.dataDir.absolutePath,
+                "sources" to localInfo(File(engine.dataDir, "sources.json"), "服务端书源本机副本"),
+                "customSources" to localInfo(File(engine.dataDir, "sources.custom.json"), "自建书源"),
+                "replace" to localInfo(File(engine.dataDir, "replace.json"), "本地替换（净化）规则"),
+                "feeds" to localInfo(File(engine.dataDir, "subscriptions.json"), "本地订阅")
+            ),
             "sources" to sources(),
-            "sourceTest" to engine.testAll.snapshot()
+            "sourceTest" to engine.testAll.snapshot(),
+            "tombstone" to engine.tombstone.snapshot()
         )
+    }
+
+    /** 本地文件状态（设置页「规则 / 书源 / 订阅」全部指向本地）：路径 + 条目数 */
+    private fun localInfo(f: File, label: String): Map<String, Any?> {
+        var count = -1
+        if (f.exists() && f.isFile) {
+            count = runCatching {
+                val el = JsonParser.parseString(f.readText(Charsets.UTF_8))
+                when {
+                    el.isJsonArray -> el.asJsonArray.size()
+                    el.isJsonObject -> el.asJsonObject.getAsJsonArray("items")?.size() ?: -1
+                    else -> -1
+                }
+            }.getOrDefault(-1)
+        }
+        return mapOf(
+            "label" to label, "path" to f.absolutePath,
+            "dir" to f.parentFile?.absolutePath.orEmpty(),
+            "exists" to (f.exists() && f.isFile),
+            "bytes" to (if (f.exists()) f.length() else 0L),
+            "count" to count
+        )
+    }
+
+    /** 本地导入净化规则 / 订阅：body {kind:"replace"|"feeds", json:"<数组 JSON>"} */
+    private fun localImport(ex: HttpExchange) {
+        if (ex.requestMethod != "POST") return json(ex, mapOf("ok" to false, "error" to "需要 POST"), 405)
+        val o = runCatching { JsonParser.parseString(readBody(ex, 32L shl 20)).asJsonObject }.getOrNull()
+            ?: return json(ex, mapOf("ok" to false, "error" to "请求 JSON 错误"), 400)
+        val kind = o.get("kind")?.asString.orEmpty()
+        val text = o.get("json")?.asString.orEmpty()
+        if (text.isBlank()) return json(ex, mapOf("ok" to false, "error" to "内容为空"), 400)
+        val f = when (kind) {
+            "replace" -> File(engine.dataDir, "replace.json")
+            "feeds" -> File(engine.dataDir, "subscriptions.json")
+            else -> return json(ex, mapOf("ok" to false, "error" to "未知类型 $kind（只支持 replace / feeds）"), 400)
+        }
+        val arr = runCatching { JsonParser.parseString(text).asJsonArray }.getOrElse {
+            return json(ex, mapOf("ok" to false, "error" to "不是 JSON 数组：${it.message}"), 400)
+        }
+        if (arr.size() == 0) return json(ex, mapOf("ok" to false, "error" to "数组为空，没有可导入的条目"), 400)
+        val merged = runCatching {
+            val old = if (f.exists()) JsonParser.parseString(f.readText(Charsets.UTF_8)).asJsonArray else null
+            val out = com.google.gson.JsonArray()
+            old?.forEach { out.add(it) }
+            arr.forEach { out.add(it) }
+            out
+        }.getOrElse { arr }
+        f.writeText(merged.toString(), Charsets.UTF_8)
+        engine.log.info("本地导入 $kind：新增 ${arr.size()} 条，合计 ${merged.size()} 条 → ${f.absolutePath}")
+        if (kind == "replace") engine.reloadReplaceStats()
+        json(ex, mapOf("ok" to true, "kind" to kind, "added" to arr.size(),
+                       "count" to merged.size(), "path" to f.absolutePath))
+    }
+
+    private fun localClear(ex: HttpExchange) {
+        if (ex.requestMethod != "POST") return json(ex, mapOf("ok" to false, "error" to "需要 POST"), 405)
+        val o = runCatching { JsonParser.parseString(readBody(ex, 1L shl 20)).asJsonObject }.getOrNull()
+            ?: return json(ex, mapOf("ok" to false, "error" to "请求 JSON 错误"), 400)
+        val kind = o.get("kind")?.asString.orEmpty()
+        val f = when (kind) {
+            "replace" -> File(engine.dataDir, "replace.json")
+            "feeds" -> File(engine.dataDir, "subscriptions.json")
+            else -> return json(ex, mapOf("ok" to false, "error" to "未知类型 $kind"), 400)
+        }
+        val n = if (f.exists()) runCatching { JsonParser.parseString(f.readText(Charsets.UTF_8)).asJsonArray.size() }.getOrDefault(0) else 0
+        if (f.exists()) f.delete()
+        if (kind == "replace") engine.reloadReplaceStats()
+        engine.log.info("本地清空 $kind：删除 $n 条")
+        json(ex, mapOf("ok" to true, "kind" to kind, "removed" to n))
+    }
+
+    /**
+     * 墓碑：GET 读状态；POST 动作
+     * {action:"add"|"remove"|"patrol"|"enable"|"disable"|"interval", bookUrl, name, intervalSec}
+     */
+    private fun tombstoneApi(ex: HttpExchange) {
+        val ts = engine.tombstone
+        if (ex.requestMethod != "POST") {
+            return json(ex, mapOf("ok" to true, "tombstone" to ts.snapshot()))
+        }
+        val o = runCatching { JsonParser.parseString(readBody(ex, 1L shl 20)).asJsonObject }.getOrNull()
+            ?: return json(ex, mapOf("ok" to false, "error" to "请求 JSON 错误"), 400)
+        val action = o.get("action")?.asString.orEmpty().lowercase()
+        val url = o.get("bookUrl")?.asString.orEmpty()
+        val name = o.get("name")?.asString.orEmpty()
+        val out = when (action) {
+            "add" -> mapOf("ok" to ts.add(url, name), "message" to "已加入墓碑")
+            "remove" -> mapOf("ok" to ts.remove(url), "message" to "已移出墓碑")
+            "patrol" -> ts.patrol()
+            "enable" -> { ts.applyEnabled(true); mapOf("ok" to true, "message" to "巡逻已开启") }
+            "disable" -> { ts.applyEnabled(false); mapOf("ok" to true, "message" to "巡逻已关闭") }
+            "interval" -> { ts.setInterval(o.get("intervalSec")?.asInt ?: 60); mapOf("ok" to true, "message" to "间隔已更新") }
+            else -> mapOf("ok" to false, "error" to "未知 action：$action")
+        }
+        json(ex, out + mapOf("tombstone" to ts.snapshot()))
     }
 
     private fun sources(): Map<String, Any?> = mapOf(
@@ -172,6 +308,8 @@ class Api(private val engine: Engine) {
             t.get("autoSource")?.let { cfg.toggles.autoSource = it.asBoolean }
         }
         o.get("autoTune")?.let { cfg.autoTune = it.asBoolean }
+        o.get("autoMdUpload")?.let { cfg.autoMdUpload = it.asBoolean }
+        o.get("autoNb2Md")?.let { cfg.autoNb2Md = it.asBoolean }
         o.get("benchMs")?.asInt?.let { cfg.benchMs = it }
         o.get("fullFetch")?.let { cfg.fullFetch = it.asBoolean }
         o.get("fullWorkers")?.asInt?.let { cfg.fullWorkers = it.coerceIn(1, 8) }
@@ -187,6 +325,30 @@ class Api(private val engine: Engine) {
         saveConfig(engine.cfgPath, cfg)
         engine.log.info("配置已更新：server=${cfg.server} supports=${cfg.supports()} workers=${cfg.workers} 缓存池=${cfg.cacheQuotaGB}GB")
         json(ex, mapOf("ok" to true, "config" to cfg.publicMap()))
+    }
+
+    /** .nb → md，默认转完即上传：body {file|sha1, upload?} */
+    private fun nb2md(ex: HttpExchange) {
+        if (ex.requestMethod != "POST") return json(ex, mapOf("ok" to false, "error" to "需要 POST"), 405)
+        val o = runCatching { JsonParser.parseString(readBody(ex, 1L shl 20)).asJsonObject }.getOrNull()
+            ?: return json(ex, mapOf("ok" to false, "error" to "请求 JSON 错误"), 400)
+        val nbDir = File(engine.cache.root, "nb")
+        val given = o.get("file")?.asString?.trim().orEmpty()
+        val sha = o.get("sha1")?.asString?.trim()?.lowercase().orEmpty()
+        val f = when {
+            given.isNotBlank() -> File(given)
+            sha.isNotBlank() -> File(nbDir, "$sha.nb")
+            else -> return json(ex, mapOf("ok" to false, "error" to "缺少 file 或 sha1"), 400)
+        }
+        val upload = o.get("upload")?.let { runCatching { it.asBoolean }.getOrNull() }
+        json(ex, engine.nb2mdJob(
+            f, upload,
+            baseOverride = o.get("serviceBase")?.asString,
+            apiTokenOverride = o.get("apiToken")?.asString,
+            uploadTokenOverride = o.get("uploadToken")?.asString,
+            limitChapters = o.get("limit")?.let { runCatching { it.asInt }.getOrNull() },
+            taskId = o.get("taskId")?.asString.orEmpty()
+        ))
     }
 
     private fun testSource(ex: HttpExchange) {

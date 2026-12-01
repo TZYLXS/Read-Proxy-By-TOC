@@ -4,7 +4,7 @@ plugins {
 }
 
 group = 'fnparse'
-version = '1.1.0'
+version = '1.3.4'
 
 repositories {
     mavenCentral()
@@ -33,6 +33,8 @@ dependencies {
     implementation 'org.mozilla:rhino:1.7.14'
     // 书源 JS 里的 java.t2s/s2t（与 Legado 同款 quick-transfer 简繁转换）
     implementation 'com.github.liuyueyi:quick-transfer-core:0.2.4'
+    // 电子书解析端：PDF 文本层（EPUB/MOBI/TXT/MD 自己实现，不引库）
+    implementation 'org.apache.pdfbox:pdfbox:2.0.30'
 }
 
 java {
@@ -60,6 +62,14 @@ tasks.named('compileKotlin') {
     dependsOn tasks.named('compileIcu4jJava')
 }
 
+// 树莓派等老系统自带的是 Java 11：字节码降到 11，JDK 17 与 JRE 11 都能跑
+// （编译仍用 JDK 17 toolchain，只是目标版本 11）
+tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11)
+    }
+}
+
 tasks.named('compileJava') {
     enabled = false
 }
@@ -69,5 +79,12 @@ tasks.withType(JavaCompile).configureEach {
 }
 
 tasks.named('jar') {
+    // 主 jar 名固定，不随 version 变化：升级安装时同名覆盖，
+    // 否则旧 fnparse-engine-kt-<旧版>.jar 会留在 lib 里被 -cp lib\* 先加载
+    archiveVersion = ''
     from sourceSets.icu4j.output
 }
+
+
+
+

@@ -1,10 +1,9 @@
 ; FnParse Win64 安装脚本（Inno Setup 6）
-; 构建前先按 BUILD.md 生成 dist\FnParse-Win64
 #define AppName "FnParse Win64"
-#define AppVer "1.1.7"
-#define SrcDir "..\..\dist\FnParse-Win64"
-#define IcoFile "fnparse.ico"
-#define IslFile "ChineseSimplified.isl"
+#define AppVer "1.3.6"
+#define SrcDir "D:\iot\fnparse-win64\dist\FnParse-Win64"
+#define IcoFile "D:\iot\fnparse-win64\installer\fnparse.ico"
+#define IslFile "D:\iot\fnparse-win64\installer\ChineseSimplified.isl"
 
 [Setup]
 AppId={{5D9C2A88-73B4-4C1E-9E52-6F17A2B3C4D5}
@@ -15,7 +14,7 @@ AppPublisher=FnParse
 DefaultDirName={autopf}\FnParse
 DefaultGroupName=FnParse
 DisableProgramGroupPage=yes
-OutputDir=..\..\dist
+OutputDir=D:\iot\fnparse-win64\dist
 OutputBaseFilename=FnParse-Win64-{#AppVer}-Setup
 SetupIconFile={#IcoFile}
 UninstallDisplayIcon={app}\FnParseDash.exe
@@ -28,7 +27,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 CloseApplications=yes
 RestartApplications=no
-InfoBeforeFile=install-info.txt
+InfoBeforeFile=D:\iot\fnparse-win64\installer\install-info.txt
 
 [Languages]
 Name: "zh"; MessagesFile: "{#IslFile}"
@@ -36,8 +35,12 @@ Name: "zh"; MessagesFile: "{#IslFile}"
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务："; Flags: unchecked
 
+[InstallDelete]
+; 升级安装：先清掉旧版引擎主 jar（1.1.8 起主 jar 名固定为 fnparse-engine-kt.jar，这里兜底历史版本）
+Type: files; Name: "{app}\engine\lib\fnparse-engine-kt-*.jar"
+
 [Files]
-Source: "{#SrcDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "engine\data\logs\*,engine\data\cache\*,engine\data\sources.json,engine\data\sources.custom.json,engine\config\config.json,cache\*"
+Source: "{#SrcDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "engine\data\logs\*,engine\data\cache\*,engine\data\sources.json,engine\data\sources.custom.json,engine\data\replace.json,engine\data\subscriptions.json,engine\config\config.json,engine\config\config.json.tmp,cache\*"
 
 [Icons]
 Name: "{group}\FnParse 大屏"; Filename: "{app}\FnParseDash.exe"; WorkingDir: "{app}"
@@ -65,4 +68,8 @@ begin
   Sleep(1500);
   Result := True;
 end;
+
+
+
+
 

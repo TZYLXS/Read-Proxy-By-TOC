@@ -113,7 +113,9 @@ void EngineClient::spawnEngine()
         });
     });
     // 强制与轮询同端口/同数据目录，避免引擎目录里残留 config.json 造成端口漂移
-    QString listen = QUrl(m_base).host() + ":" + QString::number(QUrl(m_base).port(8790));
+    // 监听地址用 0.0.0.0：局域网里的服务端 / 其他节点要能直接调 FnParse 的 /api/win/tre/*；
+    // UI 自身的请求仍走 m_base（127.0.0.1），不受影响
+    QString listen = QStringLiteral("0.0.0.0:") + QString::number(QUrl(m_base).port(8790));
     QStringList engineArgs{ "-listen", listen };
     if (m_enginePath.endsWith(".bat", Qt::CaseInsensitive)) {
         engineArgs << "-data" << QDir::toNativeSeparators(engineDir + "/data");
@@ -183,13 +185,18 @@ void EngineClient::getState()
             QJsonObject o = parseObj(reply->readAll());
             if (!o.isEmpty()) {
                 m_up = true;
+                const QString sv = o.value(QStringLiteral("config"))
+                                       .toObject()
+                                       .value(QStringLiteral("server"))
+                                       .toString();
+                if (!sv.isEmpty()) m_server = sv;
                 emit stateReady(o);
             }
         }
         reply->deleteLater();
     });
 
-    QNetworkRequest lreq(QUrl(m_base + QStringLiteral("/api/win/logs?since=%1&n=120").arg(m_logSeq)));
+    QNetworkRequest lreq(QUrl(m_base + QStringLiteral("/api/win/logs?since=%1&n=40").arg(m_logSeq)));
     lreq.setTransferTimeout(6000);
     auto *lrep = m_nam->get(lreq);
     connect(lrep, &QNetworkReply::finished, this, [this, lrep]() {
@@ -215,7 +222,7 @@ void EngineClient::post(const QString &path, const QJsonObject &body, const QStr
 {
     QNetworkRequest req(QUrl(m_base + path));
     req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
-    req.setTransferTimeout(9000);
+    req.setTransferTimeout(30000);
     auto *reply = m_nam->post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
     connect(reply, &QNetworkReply::finished, this, [this, reply, tag]() {
         QJsonObject o = parseObj(reply->readAll());
@@ -240,9 +247,49 @@ void EngineClient::syncSources()
     post("/api/win/sources/sync", QJsonObject(), QStringLiteral("同步书源"));
 }
 
+// 连接测试：取引擎 /healthz 与服务端 /api/health，能取到数据即视为连上
 void EngineClient::probe()
 {
-    post("/api/win/probe", QJsonObject(), QStringLiteral("连接测试"));
+    QNetworkRequest req(QUrl(m_base + QStringLiteral("/healthz")));
+    req.setTransferTimeout(8000);
+    auto *reply = m_nam->get(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        QJsonObject o = parseObj(reply->readAll());
+        const bool engOk = reply->error() == QNetworkReply::NoError && o.value("ok").toBool(false);
+        const QString engErr = reply->errorString();
+        const QString engVer = o.value("version").toString();
+        reply->deleteLater();
+        if (!engOk) {
+            emit notice(QStringLiteral("连接测试 失败：引擎不可达（") + engErr + QStringLiteral("）"), true);
+            return;
+        }
+        const QString engText = engVer.isEmpty() ? QStringLiteral("引擎在线")
+                                                 : QStringLiteral("引擎 ") + engVer;
+        if (m_server.isEmpty()) {
+            emit notice(QStringLiteral("连接测试 成功：") + engText + QStringLiteral("；服务端地址未配置"), false);
+            return;
+        }
+        QNetworkRequest sreq(QUrl(m_server + QStringLiteral("/api/health")));
+        sreq.setTransferTimeout(8000);
+        auto *srep = m_nam->get(sreq);
+        connect(srep, &QNetworkReply::finished, this, [this, srep, engText]() {
+            QJsonObject so = parseObj(srep->readAll());
+            const bool srvOk = srep->error() == QNetworkReply::NoError && so.value("ok").toBool(false);
+            const QString srvErr = srep->errorString();
+            const QString srvVer = so.value("version").toString();
+            srep->deleteLater();
+            if (srvOk) {
+                emit notice(QStringLiteral("连接测试 成功：") + engText +
+                                (srvVer.isEmpty() ? QStringLiteral(" · 服务端在线")
+                                                  : QStringLiteral(" · 服务端 ") + srvVer),
+                            false);
+            } else {
+                emit notice(QStringLiteral("连接测试 部分失败：") + engText +
+                                QStringLiteral("，服务端不可达（") + srvErr + QStringLiteral("）"),
+                            true);
+            }
+        });
+    });
 }
 
 void EngineClient::runTest(const QString &type, const QJsonObject &payload)
@@ -275,6 +322,42 @@ void EngineClient::removeCustomSource(const QString &url)
     postSource("/api/win/sources/custom", body, QStringLiteral("remove"));
 }
 
+// 导入本地文件：sources=书源 JSON，replace=净化规则，feeds=订阅
+void EngineClient::importLocalFile(const QString &kind, const QString &jsonText)
+{
+    QJsonObject body;
+    body.insert(QStringLiteral("json"), jsonText);
+    if (kind == QLatin1String("sources")) {
+        post("/api/win/sources/import", body, QStringLiteral("导入书源"));
+    } else {
+        body.insert(QStringLiteral("kind"), kind);
+        post("/api/win/local/import", body,
+             kind == QLatin1String("replace") ? QStringLiteral("导入净化规则") : QStringLiteral("导入订阅"));
+    }
+}
+
+void EngineClient::localClear(const QString &kind)
+{
+    QJsonObject body;
+    body.insert(QStringLiteral("kind"), kind);
+    post("/api/win/local/clear", body,
+         kind == QLatin1String("replace") ? QStringLiteral("清空净化规则") : QStringLiteral("清空订阅"));
+}
+
+// 墓碑：巡逻 / 启停 / 增删黑名单条目
+void EngineClient::tombstoneAction(const QString &action, const QString &url, const QString &name)
+{
+    QJsonObject body;
+    body.insert(QStringLiteral("action"), action);
+    if (!url.isEmpty()) body.insert(QStringLiteral("bookUrl"), url);
+    if (!name.isEmpty()) body.insert(QStringLiteral("name"), name);
+    QString tag = QStringLiteral("墓碑");
+    if (action == QLatin1String("patrol")) tag = QStringLiteral("墓碑巡逻");
+    else if (action == QLatin1String("enable")) tag = QStringLiteral("开启墓碑巡逻");
+    else if (action == QLatin1String("disable")) tag = QStringLiteral("关闭墓碑巡逻");
+    post("/api/win/tombstone", body, tag);
+}
+
 // postSource：书源工具专用，把完整响应交给界面展示（测试结果是结构化多步）。
 void EngineClient::postSource(const QString &path, const QJsonObject &body, const QString &tag)
 {
@@ -287,6 +370,57 @@ void EngineClient::postSource(const QString &path, const QJsonObject &body, cons
         o.insert(QStringLiteral("_tag"), tag);
         o.insert(QStringLiteral("_netError"), reply->errorString());
         emit sourceResult(o);
+        reply->deleteLater();
+    });
+}
+
+// 列出 cache/nb 下的整本缓存，供「.nb → md 上传」对话框选择
+void EngineClient::listNb()
+{
+    QNetworkRequest req(QUrl(m_base + QStringLiteral("/api/win/nb")));
+    req.setTransferTimeout(30000);
+    auto *reply = m_nam->get(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        QJsonObject o = parseObj(reply->readAll());
+        if (reply->error() != QNetworkReply::NoError && o.isEmpty())
+            emit notice(QStringLiteral("读取整本缓存失败：") + reply->errorString(), true);
+        emit nbListReady(o);
+        reply->deleteLater();
+    });
+}
+
+// .nb → md（upload=true 时同时上传服务端）。上传 15MB 级别会给足 10 分钟。
+void EngineClient::uploadNb(const QString &file, bool upload)
+{
+    QJsonObject body;
+    body.insert(QStringLiteral("file"), file);
+    body.insert(QStringLiteral("upload"), upload);
+    QNetworkRequest req(QUrl(m_base + QStringLiteral("/api/win/nb2md")));
+    req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+    req.setTransferTimeout(600000);
+    auto *reply = m_nam->post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        QJsonObject o = parseObj(reply->readAll());
+        const QString book = o.value("book").toString();
+        const int kb = o.value("mdKB").toInt();
+        const bool uploaded = o.value("uploaded").toBool(false);
+        const QString err = o.value("error").toString();
+        if (!o.value("ok").toBool()) {
+            QString why = err;
+            if (why.isEmpty()) why = QStringLiteral("未知原因（见引擎日志）");
+            emit notice(QStringLiteral("%1 转 md 失败：%2").arg(book, why), true);
+        } else if (uploaded) {
+            emit notice(QStringLiteral("%1 → md 完成：%2 章 / %3 KB，已上传 %4")
+                        .arg(book).arg(o.value("chapters").toInt()).arg(kb)
+                        .arg(o.value("serviceBase").toString()), false);
+        } else if (!err.isEmpty()) {
+            emit notice(QStringLiteral("%1 → md 完成：%2 章 / %3 KB，本地已生成；上传失败：%4")
+                        .arg(book).arg(o.value("chapters").toInt()).arg(kb).arg(err), true);
+        } else {
+            emit notice(QStringLiteral("%1 → md 完成：%2 章 / %3 KB，仅落本地 %4")
+                        .arg(book).arg(o.value("chapters").toInt()).arg(kb)
+                        .arg(o.value("mdPath").toString()), false);
+        }
         reply->deleteLater();
     });
 }

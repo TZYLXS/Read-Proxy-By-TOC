@@ -140,6 +140,13 @@ class SourceStore(private val dir: File, private val log: Logger) {
         val u = runCatching { java.net.URI(k) }.getOrNull()
         if (u?.host != null) {
             byUrl.entries.firstOrNull { (key, _) -> key.contains(u.host) }?.let { return it.value }
+        } else {
+            // 只给了裸域名（www.xxx.com）时也按 host 匹配，避免报“未找到书源”
+            val host = k.trim().removeSuffix("/")
+            byUrl.entries.firstOrNull { (key, _) ->
+                runCatching { java.net.URI(key).host }.getOrNull()?.equals(host, ignoreCase = true) == true
+            }?.let { return it.value }
+            byUrl.entries.firstOrNull { (key, _) -> key.contains(host, ignoreCase = true) }?.let { return it.value }
         }
         var best: BookSource? = null
         var bestLen = 0
@@ -199,7 +206,7 @@ class Cache(val root: File) {
     /** 断点元数据：记录书源/书页/书名，供重启后自动续抓 */
     fun writePartMeta(part: File, source: String, bookUrl: String, name: String, tocUrl: String) {
         if (partMetaPath(part).exists()) return
-        val m = mapOf("source" to source, "bookUrl" to bookUrl, "name" to name, "tocUrl" to tocUrl, "at" to nowMs())
+        val m = mapOf("source" to source, "bookUrl" to bookUrl, "name" to name, "tocUrl" to tocUrl, "at" to nowMs().toString(), "tries" to "0")
         runCatching { partMetaPath(part).writeText(GSON.toJson(m)) }
     }
 
@@ -212,9 +219,26 @@ class Cache(val root: File) {
                 "source" to (o.get("source")?.asString ?: ""),
                 "bookUrl" to (o.get("bookUrl")?.asString ?: ""),
                 "name" to (o.get("name")?.asString ?: ""),
-                "tocUrl" to (o.get("tocUrl")?.asString ?: "")
+                "tocUrl" to (o.get("tocUrl")?.asString ?: ""),
+                "tries" to (runCatching { o.get("tries")?.asString }.getOrNull() ?: "0")
             )
         }.getOrNull()
+    }
+
+    /** 断点连续失败计数 +1，返回累计次数（用于放弃阈值，防止无限自动续抓） */
+    fun bumpPartTries(part: File): Int {
+        val base = readPartMeta(part)
+        val tries = (base?.get("tries")?.toIntOrNull() ?: 0) + 1
+        val m = LinkedHashMap<String, String>()
+        base?.forEach { (k, v) -> if (k != "at") m[k] = v }
+        m["source"] = base?.get("source") ?: ""
+        m["bookUrl"] = base?.get("bookUrl") ?: ""
+        m["name"] = base?.get("name") ?: ""
+        m["tocUrl"] = base?.get("tocUrl") ?: ""
+        m["at"] = nowMs().toString()
+        m["tries"] = tries.toString()
+        runCatching { partMetaPath(part).writeText(GSON.toJson(m)) }
+        return tries
     }
 
     fun dropPartMeta(part: File) {
@@ -268,14 +292,30 @@ class Cache(val root: File) {
         return path.absolutePath to path.length()
     }
 
-    fun loadNB(bookUrl: String): NbBook? {
-        val f = nbPath(bookUrl)
+    fun loadNB(bookUrl: String): NbBook? = loadNBFile(nbPath(bookUrl))
+
+    /** 直接读任意 .nb 文件（大屏「.nb 转 md」用） */
+    fun loadNBFile(f: File): NbBook? {
         if (!f.exists()) return null
         val bytes = f.readBytes()
         if (bytes.size < 56 || String(bytes, 0, 8) != "FNBK1\u0000\u0000\u0000") return null
         val body = bytes.copyOfRange(56, bytes.size)
         val text = GZIPInputStream(ByteArrayInputStream(body)).readAllBytesCompat().toString(Charsets.UTF_8)
         return runCatching { GSON.fromJson(text, NbBook::class.java) }.getOrNull()
+    }
+
+    /** 列出 cache/nb 下的整本 .nb（名称、大小、章数、书 ID） */
+    fun listNb(): List<Map<String, Any?>> {
+        val files = nbDir.listFiles { f -> f.name.endsWith(".nb") } ?: return emptyList()
+        return files.sortedByDescending { it.lastModified() }.map { f ->
+            val book = runCatching { loadNBFile(f) }.getOrNull()
+            mapOf(
+                "file" to f.absolutePath, "name" to f.name,
+                "book" to (book?.name ?: ""), "bookUrl" to (book?.bookUrl ?: ""),
+                "chapters" to (book?.chapters?.size ?: 0), "runes" to (book?.runes ?: 0),
+                "size" to f.length(), "mtime" to f.lastModified()
+            )
+        }
     }
 
     fun enforce(quotaBytes: Long): Int {
@@ -299,6 +339,17 @@ class Cache(val root: File) {
         val parts = nbDir.listFiles { f -> f.name.endsWith(".nb.part") } ?: emptyArray()
         return NbStats(files.size, files.sumOf { it.length() }, quotaGB, evict.get(), "",
             parts.size, parts.sumOf { it.length() })
+    }
+
+    /** md 产物统计（大屏设置页展示）：数量 / 总大小 / 最近几本 */
+    fun mdStats(limit: Int = 12): Map<String, Any?> {
+        val dir = File(root, "md")
+        val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".md") } ?: emptyArray()
+        val total = files.sumOf { it.length() }
+        val recent = files.sortedByDescending { it.lastModified() }.take(limit).map {
+            mapOf("name" to it.nameWithoutExtension, "bytes" to it.length(), "mtime" to it.lastModified())
+        }
+        return mapOf("count" to files.size, "bytes" to total, "dir" to dir.absolutePath, "items" to recent)
     }
 
     fun usage(): Pair<Int, Int> {

@@ -16,6 +16,18 @@ data class Page(val url: String, val html: String, val charset: String, val byte
 
 data class Chapter(val title: String, val url: String)
 
+/** 书名归一化：去掉书名号、空白，用于识别目录里混入的封面/详情页条目 */
+fun normBookName(s: String): String =
+    s.replace("《", "").replace("》", "")
+        .replace("「", "").replace("」", "")
+        .replace("\u3000", "")
+        .replace(Regex("\\s+"), "")
+        .trim()
+
+/** URL 归一化：忽略协议与末尾斜杠，用于判断目录条目是否就是书籍页自身 */
+fun normUrl(u: String): String =
+    u.trim().removePrefix("https://").removePrefix("http://").removeSuffix("/").lowercase()
+
 data class ContentResult(val title: String, val paragraphs: List<String>, val ruleHit: Boolean)
 
 /**
@@ -25,7 +37,8 @@ class Fetcher(private val log: Logger) {
 
     fun fetch(rawUrl: String, methodOverride: String? = null, bodyOverride: String? = null, charsetOverride: String? = null, depth: Int = 0): Page {
         val (url, opts) = splitUrlOpts(rawUrl)
-        val method = methodOverride ?: opts["method"] ?: "GET"
+        // 书源里 method 常写成小写 post/get，HttpURLConnection 会抛 Invalid HTTP method
+        val method = (methodOverride ?: opts["method"] ?: "GET").trim().uppercase()
         val body = bodyOverride ?: opts["body"]
         val charsetOpt = charsetOverride ?: opts["charset"]
         val headers = mutableMapOf<String, String>()
@@ -33,6 +46,10 @@ class Fetcher(private val log: Logger) {
         headers["Accept"] = "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8"
         headers["Accept-Language"] = "zh-CN,zh;q=0.9"
         headers["Accept-Encoding"] = "gzip, deflate"
+        // 不少站点（如茶马小说）对无 Referer 的请求直接 403，默认按站点根目录补上
+        runCatching { URL(url) }.getOrNull()?.let { u ->
+            runCatching { headers["Referer"] = "${u.protocol}://${u.host}/" }
+        }
         if (method == "POST") headers["Content-Type"] = "application/x-www-form-urlencoded"
         var respBody = ""
         var finalUrl = url
@@ -53,6 +70,12 @@ class Fetcher(private val log: Logger) {
                 conn.outputStream.use { it.write(body.toByteArray(Charset.forName("UTF-8"))) }
             }
             val code = conn.responseCode
+            // 403/429 多为站点短时风控（同一请求头隔几秒再打就 200），退避 320ms 重试一次
+            if ((code == 403 || code == 429) && depth == 0) {
+                runCatching { conn.disconnect() }
+                runCatching { Thread.sleep(320L) }
+                return fetch(url, methodOverride, bodyOverride, charsetOverride, depth + 1)
+            }
             // HttpURLConnection 不跟 http→https 跨协议/跨主机跳转（大量老书源域名已换），手动跟最多 4 跳
             if (code in 300..399 && depth < 4) {
                 val loc = conn.getHeaderField("Location") ?: conn.getHeaderField("location")
@@ -276,8 +299,14 @@ class WebBook(private val engine: Engine) {
             .replace("{{page}}", page.toString())
         // <js> 形式的 searchUrl：带 key/page 求值出真实地址（Legado 行为）
         val rawJs = evalInlineJs(src, raw0, mapOf("key" to key, "page" to page.toString()))
-        // 相对 searchUrl 按书源域名补全（安卓 UrlAnalyzer 同等行为）
-        val raw = canonUrl(buildSearchUrl(rawJs, src.bookSourceUrl))
+        // Legado 的 URL 选项尾巴（url,{method:'POST',body:'…'}）不能参与 URI 解析，
+        // 否则 "search.php,{…}" 解析失败，相对路径永远补不上域名 → "no protocol: search.php"
+        val optAt = rawJs.indexOf(",{")
+        val urlPart = if (optAt >= 0) rawJs.substring(0, optAt) else rawJs
+        val optPart = if (optAt >= 0) rawJs.substring(optAt) else ""
+        val raw = canonUrl(buildSearchUrl(urlPart, src.bookSourceUrl)) + optPart
+        if (!raw.startsWith("http://") && !raw.startsWith("https://"))
+            throw IllegalStateException("书源地址无法补全（bookSourceUrl=${src.bookSourceUrl}，searchUrl=$urlPart）")
         val pg = fetcher.fetch(raw)
         engine.log.debug("搜索页 ${pg.url} 编码=${pg.charset} 长度=${pg.html.length}")
         val listRule = rule.bookList
@@ -389,7 +418,33 @@ class WebBook(private val engine: Engine) {
         if (reverse) chapters.reverse()
         val dedup = LinkedHashMap<String, Chapter>()
         for (c in chapters) dedup.putIfAbsent(c.url, c)
-        return dedup.values.toList() to true
+        var list = dedup.values.toList()
+        // 去噪：目录里常混入书籍详情页自身（标题为空、URL 就是 bookUrl），该页没有正文，
+        // 会让整本抓取永远缺一章、断点无限续抓（faloo 的这条即如此）；其次是标题等于书名的封面条目
+        if (list.size > 1) {
+            val effName = name.ifBlank {
+                runCatching {
+                    val d = org.jsoup.Jsoup.parse(pg.html, pg.url)
+                    val og = d.selectFirst("meta[property=og:title]")?.attr("content") ?: ""
+                    if (og.isNotBlank()) og
+                    else d.title().substringBefore('_').substringBefore('|').substringBefore('-').trim()
+                }.getOrDefault("")
+            }
+            val bookNorm = normBookName(effName)
+            val selfUrl = normUrl(bookUrl)
+            val cleaned = list.filter { c ->
+                val t = normBookName(c.title)
+                if (normUrl(c.url) == selfUrl) return@filter false
+                if (t.isEmpty()) return@filter false
+                if (bookNorm.isNotEmpty() && t == bookNorm) return@filter false
+                true
+            }
+            if (cleaned.isNotEmpty() && cleaned.size < list.size) {
+                engine?.log?.info("[toc] 《$effName》剔除封面/详情页条目 ${list.size - cleaned.size} 条（${list.filter { it !in cleaned }.joinToString("; ") { "'${it.title}' ${it.url}" }}）")
+                list = cleaned
+            }
+        }
+        return list to true
     }
 
     // ---- 单步 CSS 规则快路径（仅用于 toc 逐章取标题/链接） ----

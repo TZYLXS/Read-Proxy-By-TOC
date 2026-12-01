@@ -29,11 +29,24 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFormLayout>
+#include <QProgressBar>
+#include <QGroupBox>
+#include <QDesktopServices>
+#include <QUrl>
+#include <QSysInfo>
+#include <QShortcut>
+#include <QKeySequence>
+#include <QFileDialog>
 #include <QPixmap>
 #include <QFile>
 #include <QFontDatabase>
 #include <QTimer>
+#include <QMessageBox>
+#include <QApplication>
+#include <QScreen>
+#include <QGuiApplication>
 #include <algorithm>
+#include <iterator>
 
 static const QColor ACCENT(56, 225, 255);
 static const QColor GREEN(126, 231, 135);
@@ -76,8 +89,22 @@ static QLabel *chip(const QString &text, QWidget *parent)
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 {
     setWindowTitle(QStringLiteral("FnParse · Win64 代理解析引擎"));
-    resize(1560, 980);
-    setMinimumSize(1280, 820);
+    // 高 DPI 下 1560 逻辑宽可能超过屏幕物理宽度，窗口跑到屏幕外会把左栏裁掉，
+    // 所以初始尺寸按可用屏幕区域收敛，窗口跑到屏幕外时再拉回来。
+    const QRect avail = screen() ? screen()->availableGeometry() : QRect(0, 0, 1560, 980);
+    const int winW = qMin(1470, avail.width() - 32);
+    const int winH = qMin(900, avail.height() - 32);
+    resize(qMax(1180, winW), qMax(720, winH));
+    setMinimumSize(qMin(1180, avail.width()), qMin(700, avail.height()));
+    // 首次显示后再矫正一次：高 DPI 下 resize 可能被 DWM 放大，窗口会越出屏幕左侧
+    QTimer::singleShot(0, this, [this]() {
+        auto *s = screen();
+        if (!s) return;
+        const QRect a = s->availableGeometry();
+        const int w = qMin(width(), a.width() - 16);
+        const int h = qMin(height(), a.height() - 16);
+        setGeometry(a.x() + (a.width() - w) / 2, a.y() + (a.height() - h) / 2, w, h);
+    });
 
     auto *central = new QWidget(this);
     central->setObjectName("root");
@@ -105,6 +132,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     connect(m_cl, &EngineClient::notice, this, &MainWindow::onNotice);
     connect(m_cl, &EngineClient::engineUp, this, &MainWindow::onEngineUp);
     connect(m_cl, &EngineClient::sourceResult, this, &MainWindow::onSourceResult);
+    connect(m_cl, &EngineClient::nbListReady, this, &MainWindow::onNbList);
 
     connect(m_toc, &QAbstractButton::toggled, this, &MainWindow::pushToggles);
     connect(m_tre, &QAbstractButton::toggled, this, &MainWindow::pushToggles);
@@ -112,6 +140,12 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 
     addLog("info", QStringLiteral("大屏启动，准备拉起解析引擎…"), QDateTime::currentMSecsSinceEpoch());
     QTimer::singleShot(200, this, [this]() { m_cl->startEngine(); });
+
+    // F11 全屏 / 取消全屏（默认全屏启动）
+    auto *fs = new QShortcut(QKeySequence(Qt::Key_F11), this);
+    connect(fs, &QShortcut::activated, this, [this]() {
+        if (isFullScreen()) showNormal(); else showFullScreen();
+    });
 }
 
 QWidget *MainWindow::buildHeader()
@@ -150,31 +184,34 @@ QWidget *MainWindow::buildHeader()
 
     h->addStretch(1);
 
-    auto *bSync = new QPushButton(QStringLiteral("同步书源"), w);
     auto *bProbe = new QPushButton(QStringLiteral("测试连接"), w);
     auto *bRestart = new QPushButton(QStringLiteral("重启引擎"), w);
     bRestart->setObjectName("danger");
-    h->addWidget(bSync);
+    auto *bSet = new QPushButton(QStringLiteral("设置"), w);
+    bSet->setObjectName("primary");
     h->addWidget(bProbe);
     h->addWidget(bRestart);
+    h->addWidget(bSet);
 
-    connect(bSync, &QPushButton::clicked, this, [this]() { m_cl->syncSources(); });
     connect(bProbe, &QPushButton::clicked, this, [this]() { m_cl->probe(); });
     connect(bRestart, &QPushButton::clicked, this, [this]() {
         addLog("warn", QStringLiteral("手动重启引擎"), QDateTime::currentMSecsSinceEpoch());
         m_cl->restartEngine();
     });
+    connect(bSet, &QPushButton::clicked, this, &MainWindow::openSettings);
     return w;
 }
 
 QWidget *MainWindow::buildLeft()
 {
-    // 左栏整体放进滚动区：窗口高度不足时不会把输入框/开关压扁
+    // 左栏整体放进滚动区：窗口高度不足时不压扁进度行
     auto *scroll = new QScrollArea(this);
     scroll->setObjectName("leftScroll");
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
-    scroll->setFixedWidth(352);
+    // 左栏宽度弹性：窗口宽时 360，窄时收缩到 316，避免卡片被横向裁掉
+    scroll->setMinimumWidth(316);
+    scroll->setMaximumWidth(360);
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
 
     auto *w = new QWidget(scroll);
@@ -201,66 +238,490 @@ QWidget *MainWindow::buildLeft()
     sv->addWidget(m_bridge);
     v->addWidget(makePanel(QStringLiteral("通道开关（默认全开）"), sw, w));
 
-    auto *cfg = new QWidget(w);
-    auto *cv = new QVBoxLayout(cfg);
-    cv->setContentsMargins(0, 0, 0, 0);
-    cv->setSpacing(6);
-    auto *l1 = new QLabel(QStringLiteral("服务端地址"), cfg);
-    l1->setObjectName("fieldLabel");
-    m_serverEdit = new QLineEdit(cfg);
-    m_serverEdit->setPlaceholderText(QStringLiteral("http://<服务器地址>:<端口>"));
-    m_serverEdit->setMinimumHeight(30);
-    auto *l2 = new QLabel(QStringLiteral("访问令牌 X-Api-Token"), cfg);
-    l2->setObjectName("fieldLabel");
-    m_tokenEdit = new QLineEdit(cfg);
-    m_tokenEdit->setEchoMode(QLineEdit::Password);
-    m_tokenEdit->setPlaceholderText(QStringLiteral("已设置则留空不修改"));
-    m_tokenEdit->setMinimumHeight(30);
-    auto *l3 = new QLabel(QStringLiteral("并发 worker"), cfg);
-    l3->setObjectName("fieldLabel");
-    m_workers = new QSpinBox(cfg);
-    m_workers->setRange(1, 16);
-    m_workers->setValue(3);
-    m_workers->setMinimumHeight(30);
-    auto *lq = new QLabel(QStringLiteral("整本缓存池上限（GB，可改）"), cfg);
-    lq->setObjectName("fieldLabel");
-    m_quota = new QSpinBox(cfg);
-    m_quota->setRange(1, 512);
-    m_quota->setValue(32);
-    m_quota->setSuffix(QStringLiteral(" GB"));
-    m_quota->setMinimumHeight(30);
-    auto *bApply = new QPushButton(QStringLiteral("应用到引擎"), cfg);
-    cv->addWidget(l1);
-    cv->addWidget(m_serverEdit);
-    cv->addWidget(l2);
-    cv->addWidget(m_tokenEdit);
-    cv->addWidget(l3);
-    cv->addWidget(m_workers);
-    cv->addWidget(lq);
-    cv->addWidget(m_quota);
-    cv->addWidget(bApply);
-    connect(bApply, &QPushButton::clicked, this, &MainWindow::applyServer);
-    v->addWidget(makePanel(QStringLiteral("服务端接入"), cfg, w));
+    // 墓碑：已删书黑名单 + 定时巡逻。服务端 POST /api/m/books 的本地书分支不查墓碑，
+    // 删掉会被手机客户端整批推回；这一层在 Windows 端把回灌压掉。
+    auto *tsBody = new QWidget(w);
+    auto *tv = new QVBoxLayout(tsBody);
+    tv->setContentsMargins(0, 0, 0, 0);
+    tv->setSpacing(6);
+    m_tsSwitch = new ToggleSwitch(QStringLiteral("墓碑巡逻"),
+                                  QStringLiteral("命中黑名单 → 立刻在服务端书架再删一次"), RED, tsBody);
+    m_tsSwitch->setCheckedSilently(true);
+    connect(m_tsSwitch, &ToggleSwitch::toggled, this, [this](bool on) {
+        if (m_tsSyncing) return;
+        m_cl->tombstoneAction(on ? QStringLiteral("enable") : QStringLiteral("disable"));
+    });
+    m_tsMeta = new QLabel(QStringLiteral("-- 条 · 每 60 秒巡逻"), tsBody);
+    m_tsMeta->setObjectName("hint");
+    m_tsMeta->setWordWrap(true);
+    m_tsStat = new QLabel(QStringLiteral("上次巡逻 -- · 累计拦截 -- 次"), tsBody);
+    m_tsStat->setObjectName("hint");
+    m_tsStat->setWordWrap(true);
+    m_tsHit = new QLabel(QStringLiteral("最近拦截：--"), tsBody);
+    m_tsHit->setObjectName("hint");
+    m_tsHit->setWordWrap(true);
+    auto *tsBtn = new QPushButton(QStringLiteral("立即巡逻"), tsBody);
+    connect(tsBtn, &QPushButton::clicked, this, [this]() {
+        m_cl->tombstoneAction(QStringLiteral("patrol"));
+    });
+    auto *tsRow = new QHBoxLayout();
+    tsRow->setContentsMargins(0, 0, 0, 0);
+    tsRow->addWidget(tsBtn);
+    tsRow->addStretch(1);
+    tv->addWidget(m_tsSwitch);
+    tv->addWidget(m_tsMeta);
+    tv->addWidget(m_tsStat);
+    tv->addWidget(m_tsHit);
+    tv->addLayout(tsRow);
+    v->addWidget(makePanel(QStringLiteral("墓碑 · 已删书巡逻"), tsBody, w));
 
-    auto *sbox = new QWidget(w);
-    auto *sbv = new QVBoxLayout(sbox);
-    sbv->setContentsMargins(0, 0, 0, 0);
-    sbv->setSpacing(6);
-    auto *hint = new QLabel(QStringLiteral("书源以服务端 /api/m/sources.json 为唯一来源，10 分钟 TTL。"), sbox);
-    hint->setObjectName("hint");
-    hint->setWordWrap(true);
-    m_sourceList = new QListWidget(sbox);
-    m_sourceList->setObjectName("sourceList");
-    m_sourceList->setMinimumHeight(120);
-    auto *bTool = new QPushButton(QStringLiteral("书源工具 · 测试 / 添加（只出不进）"), sbox);
-    sbv->addWidget(hint);
-    sbv->addWidget(bTool);
-    sbv->addWidget(m_sourceList);
-    v->addWidget(makePanel(QStringLiteral("书源"), sbox, w), 1);
+    // 整本缓存下载进度：每本书一行 + 进度条
+    auto *nbBody = new QWidget(w);
+    m_nbRows = new QVBoxLayout(nbBody);
+    m_nbRows->setContentsMargins(0, 0, 0, 0);
+    m_nbRows->setSpacing(6);
+    m_nbEmpty = new QLabel(QStringLiteral("暂无整本抓取任务（服务端下发 TOC 后自动开抓）"), nbBody);
+    m_nbEmpty->setObjectName("hint");
+    m_nbEmpty->setWordWrap(true);
+    m_nbRows->addWidget(m_nbEmpty);
+    m_nbRows->addStretch(0);
+    v->addWidget(makePanel(QStringLiteral("整本缓存 · 下载进度"), nbBody, w), 1);
+
+    // md 转换 / 上传进度：每本书一行 + 进度条
+    auto *mdBody = new QWidget(w);
+    m_mdRows = new QVBoxLayout(mdBody);
+    m_mdRows->setContentsMargins(0, 0, 0, 0);
+    m_mdRows->setSpacing(6);
+    m_mdEmpty = new QLabel(QStringLiteral("暂无 md 转换任务（底栏「整本 → md 上传」发起）"), mdBody);
+    m_mdEmpty->setObjectName("hint");
+    m_mdEmpty->setWordWrap(true);
+    m_mdRows->addWidget(m_mdEmpty);
+    m_mdRows->addStretch(0);
+    v->addWidget(makePanel(QStringLiteral("md 转换 · 上传进度"), mdBody, w), 1);
+
     v->addStretch(0);
     scroll->setWidget(w);
-    connect(bTool, &QPushButton::clicked, this, &MainWindow::openSourceTool);
     return scroll;
+}
+
+// 逐本进度条：progress 数组（kind/name/done/total/percent/status/note）
+void MainWindow::syncProgress(const QJsonArray &progress)
+{
+    if (!m_nbRows || !m_mdRows) return;
+
+    struct Item { QString key, kind, name, note, status; int done = 0, total = 0, percent = 0; };
+    QVector<Item> nbItems, mdItems;
+    for (const QJsonValue &vv : progress) {
+        QJsonObject o = vv.toObject();
+        Item it;
+        it.key = o.value("key").toString() + QStringLiteral("|") + o.value("kind").toString();
+        it.kind = o.value("kind").toString();
+        it.name = o.value("name").toString();
+        if (it.name.isEmpty()) it.name = o.value("key").toString();
+        it.status = o.value("status").toString();
+        it.done = o.value("done").toInt();
+        it.total = o.value("total").toInt();
+        it.percent = o.value("percent").toInt();
+        it.note = o.value("note").toString();
+        (it.kind == QLatin1String("md") ? mdItems : nbItems).push_back(it);
+    }
+
+    auto ensureRow = [this](const Item &it) -> ProgRow {
+        ProgRow &r = m_rows[it.key];
+        if (r.w) return r;
+        r.w = new QWidget(this);
+        r.w->setObjectName("progRow");
+        auto *grid = new QVBoxLayout(r.w);
+        grid->setContentsMargins(8, 6, 8, 6);
+        grid->setSpacing(3);
+        auto *top = new QHBoxLayout();
+        top->setContentsMargins(0, 0, 0, 0);
+        r.name = new QLabel(r.w);
+        r.name->setObjectName("progName");
+        r.name->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        r.pct = new QLabel(r.w);
+        r.pct->setObjectName("progPct");
+        r.pct->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        r.pct->setMinimumWidth(74);
+        top->addWidget(r.name, 1);
+        top->addWidget(r.pct);
+        grid->addLayout(top);
+        r.bar = new QProgressBar(r.w);
+        r.bar->setRange(0, 100);
+        r.bar->setTextVisible(false);
+        r.bar->setFixedHeight(8);
+        grid->addWidget(r.bar);
+        r.note = new QLabel(r.w);
+        r.note->setObjectName("progNote");
+        r.note->setWordWrap(true);
+        grid->addWidget(r.note);
+        return r;
+    };
+
+    auto layoutFor = [this](const Item &it) -> QVBoxLayout * {
+        return it.kind == QLatin1String("md") ? m_mdRows : m_nbRows;
+    };
+    Q_UNUSED(layoutFor);
+
+    // 先建/更新所有行
+    QMap<QString, bool> alive;
+    for (const Item &it : nbItems) alive.insert(it.key, true);
+    for (const Item &it : mdItems) alive.insert(it.key, true);
+    for (auto it = m_rows.begin(); it != m_rows.end(); ++it) {
+        if (alive.contains(it.key())) continue;
+        if (it->w) { it->w->setParent(nullptr); it->w->deleteLater(); }
+    }
+    for (auto it = m_rows.begin(); it != m_rows.end();) {
+        it = alive.contains(it.key()) ? std::next(it) : m_rows.erase(it);
+    }
+
+    auto fill = [&](const QVector<Item> &items, QVBoxLayout *slot, QLabel *empty) {
+        for (const Item &it : items) {
+            ProgRow r = ensureRow(it);
+            // 始终排在 stretch 之前（从上往下堆），跨面板切换时也自动换父
+            slot->insertWidget(qMax(0, slot->count() - 1), r.w);
+            r.name->setText(it.name);
+            r.bar->setValue(it.status == QLatin1String("done") ? 100 : it.percent);
+            QString phase;
+            if (it.status == QLatin1String("done")) phase = QStringLiteral("完成");
+            else if (it.status == QLatin1String("fail")) phase = QStringLiteral("失败");
+            else if (it.status == QLatin1String("skip")) phase = QStringLiteral("跳过");
+            else phase = QStringLiteral("进行中");
+            QString pctText = it.total > 0
+                ? QStringLiteral("%1/%2 章 · %3%").arg(it.done).arg(it.total).arg(it.percent)
+                : QStringLiteral("%1").arg(phase);
+            if (it.status != QLatin1String("running") && it.total > 0)
+                pctText = QStringLiteral("%1 · %2").arg(phase, pctText);
+            r.pct->setText(pctText);
+            QString note = it.note;
+            if (note.isEmpty()) note = phase;
+            r.note->setText(note);
+            QString color = it.status == QLatin1String("fail") ? "danger"
+                          : it.status == QLatin1String("skip") ? "warn"
+                          : it.status == QLatin1String("done") ? "ok" : "run";
+            r.bar->setProperty("state", color);
+            r.bar->style()->unpolish(r.bar);
+            r.bar->style()->polish(r.bar);
+        }
+        empty->setVisible(items.isEmpty());
+        // 空提示置于第一位
+        if (items.isEmpty() && slot->indexOf(empty) < 0) slot->insertWidget(0, empty);
+    };
+    fill(nbItems, m_nbRows, m_nbEmpty);
+    fill(mdItems, m_mdRows, m_mdEmpty);
+}
+
+QString MainWindow::serviceBase() const
+{
+    QString s = m_lastServer.trimmed();
+    if (s.isEmpty() && m_setServer) s = m_setServer->text().trimmed();
+    while (s.endsWith('/')) s.chop(1);
+    return s;
+}
+
+// 墓碑面板刷新：条目数 / 巡逻间隔 / 上次巡逻 / 累计拦截 / 最近一次命中
+void MainWindow::syncTombstone(const QJsonObject &t)
+{
+    if (!m_tsMeta || t.isEmpty()) return;
+    const int count = t.value("count").toInt();
+    const int sec = t.value("intervalSec").toInt(60);
+    const bool on = t.value("enabled").toBool(true);
+
+    QString meta = QStringLiteral("%1 条黑名单 · 每 %2 秒巡逻").arg(count).arg(sec);
+    if (!on) meta += QStringLiteral(" · 已暂停");
+    m_tsMeta->setText(meta);
+
+    if (m_tsSwitch && m_tsSwitch->isChecked() != on) {
+        m_tsSyncing = true;
+        m_tsSwitch->setCheckedSilently(on);
+        m_tsSyncing = false;
+    }
+
+    const qint64 lastRun = (qint64)t.value("lastRun").toDouble();
+    const QString last = lastRun > 0
+        ? QDateTime::fromMSecsSinceEpoch(lastRun).toString(QStringLiteral("HH:mm:ss"))
+        : QStringLiteral("--");
+    m_tsStat->setText(QStringLiteral("上次巡逻 %1 · 累计拦截 %2 次（%3 轮）")
+                          .arg(last).arg(t.value("hits").toInt()).arg(t.value("rounds").toInt()));
+
+    const QString err = t.value("lastError").toString();
+    const QString hit = t.value("lastHit").toString();
+    if (!err.isEmpty()) m_tsHit->setText(QStringLiteral("异常：%1").arg(err));
+    else if (!hit.isEmpty()) m_tsHit->setText(QStringLiteral("最近拦截：%1").arg(hit));
+    else m_tsHit->setText(QStringLiteral("最近拦截：无（书架干净）"));
+}
+
+void MainWindow::openServicePage(const QString &hash){
+    const QString base = serviceBase();
+    if (base.isEmpty()) {
+        addLog("warn", QStringLiteral("未配置接入地址，无法打开服务端页面"), QDateTime::currentMSecsSinceEpoch());
+        return;
+    }
+    QDesktopServices::openUrl(QUrl(base + "/" + hash));
+    addLog("info", QStringLiteral("打开服务端页面：%1/%2").arg(base, hash), QDateTime::currentMSecsSinceEpoch());
+}
+
+// 导入本地文件：选 JSON → 读文本 → 交引擎写库（sources / replace / feeds）
+void MainWindow::importLocalFile(const QString &kind)
+{
+    QString title;
+    if (kind == QLatin1String("sources"))
+        title = QStringLiteral("选择书源 JSON（Legado 书源数组）");
+    else if (kind == QLatin1String("replace"))
+        title = QStringLiteral("选择净化规则 JSON（exportReplaceRule 数组）");
+    else
+        title = QStringLiteral("选择订阅 JSON（数组）");
+
+    const QString path = QFileDialog::getOpenFileName(m_setDlg, title, QString(),
+                                                     QStringLiteral("JSON 文件 (*.json);;所有文件 (*)"));
+    if (path.isEmpty()) return;
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        addLog("error", QStringLiteral("读取失败：%1（%2）").arg(path, f.errorString()),
+               QDateTime::currentMSecsSinceEpoch());
+        return;
+    }
+    const QByteArray raw = f.readAll();
+    f.close();
+    if (raw.trimmed().isEmpty()) {
+        addLog("error", QStringLiteral("文件为空：") + path, QDateTime::currentMSecsSinceEpoch());
+        return;
+    }
+    addLog("info", QStringLiteral("导入 %1：%2（%3 KB）").arg(kind, path).arg(raw.size() / 1024),
+           QDateTime::currentMSecsSinceEpoch());
+    m_cl->importLocalFile(kind, QString::fromUtf8(raw));
+}
+
+void MainWindow::buildSettings()
+{
+    if (m_setDlg) return;
+    m_setDlg = new QDialog(this);
+    m_setDlg->setWindowTitle(QStringLiteral("设置"));
+    m_setDlg->resize(820, 690);
+    auto *outerS = new QVBoxLayout(m_setDlg);
+    outerS->setContentsMargins(12, 10, 12, 10);
+    outerS->setSpacing(8);
+    auto *scroll = new QScrollArea(m_setDlg);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    auto *body = new QWidget(scroll);
+    auto *v = new QVBoxLayout(body);
+    v->setContentsMargins(6, 4, 6, 4);
+    v->setSpacing(10);
+
+    auto *tip = new QLabel(QStringLiteral(
+        "接入地址、访问令牌、缓存与线程、内容管理全部收在这里；首次启动会自动弹出本窗口。\n"
+        "服务端 4.0.3 起 /api 统一门禁：令牌没填，顶栏会显示「服务端 需令牌」，任务领取与 md 上传都会 401。"),
+        m_setDlg);
+    tip->setObjectName("hint");
+    tip->setWordWrap(true);
+    v->addWidget(tip);
+
+    // ---- 缓存与空间 ----
+    auto *gCache = new QGroupBox(QStringLiteral("缓存与空间"), m_setDlg);
+    auto *gl = new QVBoxLayout(gCache);
+    gl->setSpacing(6);
+    auto *fl = new QFormLayout();
+    fl->setContentsMargins(0, 0, 0, 0);
+    m_setNbCount = new QLabel(QStringLiteral("--"), gCache);
+    m_setNbCount->setWordWrap(true);
+    m_setMdCount = new QLabel(QStringLiteral("--"), gCache);
+    m_setMdCount->setWordWrap(true);
+    m_setVersion = new QLabel(QStringLiteral("--"), gCache);
+    m_setVersion->setWordWrap(true);
+    fl->addRow(QStringLiteral("nb 整本缓存数量"), m_setNbCount);
+    fl->addRow(QStringLiteral("md 转换产物数量"), m_setMdCount);
+    fl->addRow(QStringLiteral("引擎 / 界面版本"), m_setVersion);
+    gl->addLayout(fl);
+    m_setSpaceBar = new QProgressBar(gCache);
+    m_setSpaceBar->setRange(0, 100);
+    m_setSpaceBar->setValue(0);
+    m_setSpaceBar->setTextVisible(false);
+    m_setSpaceBar->setFixedHeight(10);
+    m_setSpace = new QLabel(QStringLiteral("缓存目录占用 --"), gCache);
+    m_setSpace->setWordWrap(true);
+    m_setSpace->setObjectName("hint");
+    gl->addWidget(m_setSpaceBar);
+    gl->addWidget(m_setSpace);
+    v->addWidget(gCache);
+
+    // ---- 接入 ----
+    auto *gIn = new QGroupBox(QStringLiteral("服务端接入"), m_setDlg);
+    auto *il = new QFormLayout(gIn);
+    il->setContentsMargins(0, 0, 0, 0);
+    m_setServer = new QLineEdit(gIn);
+    m_setServer->setPlaceholderText(QStringLiteral("http://<服务器地址>:<端口>"));
+    m_setServer->setMinimumHeight(30);
+    m_setToken = new QLineEdit(gIn);
+    m_setToken->setEchoMode(QLineEdit::Password);
+    m_setToken->setPlaceholderText(QStringLiteral("已设置则留空不改；首次配置必填"));
+    m_setToken->setMinimumHeight(30);
+    m_setTokenState = new QLabel(QStringLiteral("--"), gIn);
+    m_setTokenState->setObjectName("hint");
+    il->addRow(QStringLiteral("接入地址"), m_setServer);
+    il->addRow(QStringLiteral("访问令牌（X-Api-Token）"), m_setToken);
+    il->addRow(QStringLiteral("令牌状态"), m_setTokenState);
+    v->addWidget(gIn);
+
+    // ---- 运行参数 ----
+    auto *gRun = new QGroupBox(QStringLiteral("运行参数"), m_setDlg);
+    auto *rl = new QFormLayout(gRun);
+    rl->setContentsMargins(0, 0, 0, 0);
+    m_setWorkers = new QSpinBox(gRun);
+    m_setWorkers->setRange(1, 16);
+    m_setWorkers->setValue(3);
+    m_setWorkers->setMinimumHeight(30);
+    m_setQuota = new QSpinBox(gRun);
+    m_setQuota->setRange(1, 512);
+    m_setQuota->setValue(32);
+    m_setQuota->setSuffix(QStringLiteral(" GB"));
+    m_setQuota->setMinimumHeight(30);
+    rl->addRow(QStringLiteral("线程数（并发 worker）"), m_setWorkers);
+    rl->addRow(QStringLiteral("缓存区大小"), m_setQuota);
+    v->addWidget(gRun);
+
+    // ---- 更新与内容管理 ----
+    auto *gOps = new QGroupBox(QStringLiteral("更新与内容管理"), m_setDlg);
+    auto *gol = new QGridLayout(gOps);
+    gol->setContentsMargins(0, 0, 0, 0);
+    gol->setSpacing(8);
+
+    auto *bWebview = new QPushButton(QStringLiteral("内置 WebView 更新"), gOps);
+    bWebview->setToolTip(QStringLiteral("当前大屏为纯 Qt 构建，未打包 WebEngine；点此打开 Qt 官方下载页获取最新组件"));
+    auto *bEngine = new QPushButton(QStringLiteral("内置引擎更新"), gOps);
+    bEngine->setToolTip(QStringLiteral("打开 GitHub Releases 检查 FnParse / Read-Proxy 最新版本"));
+    auto *bSources = new QPushButton(QStringLiteral("导入书源文件"), gOps);
+    bSources->setToolTip(QStringLiteral("选择 Legado 书源 JSON（数组），作为自建源导入本地，服务端同步不会覆盖"));
+    auto *bSyncSrc = new QPushButton(QStringLiteral("同步书源"), gOps);
+    bSyncSrc->setToolTip(QStringLiteral("从服务端 /api/m/sources.json 拉一次，写入本机 sources.json"));
+    auto *bTool = new QPushButton(QStringLiteral("书源工具"), gOps);
+    bTool->setToolTip(QStringLiteral("添加网络源 / 测试所有源 / 删除自建源"));
+
+    auto *bPurify = new QPushButton(QStringLiteral("导入净化规则"), gOps);
+    bPurify->setToolTip(QStringLiteral("选择 Legado exportReplaceRule.json（数组），写入本地 replace.json 并立即生效"));
+    auto *bPurifyClear = new QPushButton(QStringLiteral("清空净化规则"), gOps);
+    auto *bFeed = new QPushButton(QStringLiteral("导入订阅"), gOps);
+    bFeed->setToolTip(QStringLiteral("选择订阅 JSON（数组），写入本地 subscriptions.json"));
+    auto *bFeedClear = new QPushButton(QStringLiteral("清空订阅"), gOps);
+
+    m_setSrcInfo = new QLabel(QStringLiteral("书源：--"), gOps);
+    m_setSrcInfo->setObjectName("hint");
+    m_setSrcInfo->setWordWrap(true);
+    m_setRuleInfo = new QLabel(QStringLiteral("净化规则：--"), gOps);
+    m_setRuleInfo->setObjectName("hint");
+    m_setRuleInfo->setWordWrap(true);
+    m_setFeedInfo = new QLabel(QStringLiteral("订阅：--"), gOps);
+    m_setFeedInfo->setObjectName("hint");
+    m_setFeedInfo->setWordWrap(true);
+
+    gol->addWidget(bWebview, 0, 0);
+    gol->addWidget(bEngine, 0, 1);
+    gol->addWidget(bTool, 0, 2);
+    gol->addWidget(bSyncSrc, 1, 0);
+    gol->addWidget(bSources, 1, 1);
+    gol->addWidget(bPurifyClear, 1, 2);
+    gol->addWidget(bPurify, 2, 0);
+    gol->addWidget(bFeed, 2, 1);
+    gol->addWidget(bFeedClear, 2, 2);
+    gol->addWidget(m_setSrcInfo, 3, 0, 1, 3);
+    gol->addWidget(m_setRuleInfo, 4, 0, 1, 3);
+    gol->addWidget(m_setFeedInfo, 5, 0, 1, 3);
+    v->addWidget(gOps);
+
+    auto *note = new QLabel(QStringLiteral(
+        "书源 / 净化规则 / 订阅全部是软件内置功能：导入文件、同步、清空都在本机完成，不跳网页；\n"
+        "净化规则写入 data/replace.json 后立即参与 .nb→md 输出清洗（正则格式与 Legado 一致）。"), m_setDlg);
+    note->setObjectName("hint");
+    note->setWordWrap(true);
+    v->addWidget(note);
+
+    v->addStretch(1);
+    scroll->setWidget(body);
+    outerS->addWidget(scroll, 1);
+
+    auto *btns = new QHBoxLayout();
+    auto *bSave = new QPushButton(QStringLiteral("保存并应用"), m_setDlg);
+    bSave->setObjectName("primary");
+    auto *bClose = new QPushButton(QStringLiteral("关闭"), m_setDlg);
+    btns->addStretch(1);
+    btns->addWidget(bSave);
+    btns->addWidget(bClose);
+    outerS->addLayout(btns);
+
+    connect(bClose, &QPushButton::clicked, m_setDlg, &QDialog::hide);
+    connect(bSave, &QPushButton::clicked, this, &MainWindow::saveSettings);
+    connect(bWebview, &QPushButton::clicked, this, [this]() {
+        addLog("warn", QStringLiteral("当前大屏为纯 Qt 构建，未打包 WebEngine；打开 Qt 下载页"), QDateTime::currentMSecsSinceEpoch());
+        QDesktopServices::openUrl(QUrl(QStringLiteral("https://www.qt.io/download-open-source")));
+    });
+    connect(bEngine, &QPushButton::clicked, this, [this]() {
+        QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/TZYLXS/Read-Proxy-By-TOC/releases")));
+    });
+    connect(bSyncSrc, &QPushButton::clicked, this, [this]() {
+        m_cl->syncSources();
+        addLog("info", QStringLiteral("同步书源：从服务端拉取到本机"), QDateTime::currentMSecsSinceEpoch());
+    });
+    connect(bSources, &QPushButton::clicked, this, [this]() { importLocalFile(QStringLiteral("sources")); });
+    connect(bPurify, &QPushButton::clicked, this, [this]() { importLocalFile(QStringLiteral("replace")); });
+    connect(bPurifyClear, &QPushButton::clicked, this, [this]() {
+        if (!m_setDlg) return;
+        m_cl->localClear(QStringLiteral("replace"));
+        addLog("warn", QStringLiteral("已请求清空本地净化规则"), QDateTime::currentMSecsSinceEpoch());
+    });
+    connect(bFeed, &QPushButton::clicked, this, [this]() { importLocalFile(QStringLiteral("feeds")); });
+    connect(bFeedClear, &QPushButton::clicked, this, [this]() {
+        m_cl->localClear(QStringLiteral("feeds"));
+        addLog("warn", QStringLiteral("已请求清空本地订阅"), QDateTime::currentMSecsSinceEpoch());
+    });
+    connect(bTool, &QPushButton::clicked, this, &MainWindow::openSourceTool);
+}
+
+void MainWindow::openSettings()
+{
+    buildSettings();
+    if (m_settingsFirstRun) m_setDlg->setWindowTitle(QStringLiteral("首次配置 · 接入地址与令牌"));
+    else m_setDlg->setWindowTitle(QStringLiteral("设置"));
+
+    if (!m_setServer->hasFocus()) m_setServer->setText(m_lastServer);
+    if (m_lastWorkers > 0) m_setWorkers->setValue(m_lastWorkers);
+    if (m_lastQuotaGB > 0) m_setQuota->setValue(m_lastQuotaGB);
+    m_setToken->clear();
+    m_setTokenState->setText(m_tokenSet
+        ? QStringLiteral("已设置（留空不改）")
+        : QStringLiteral("未设置 · wan 模式下任务会 401"));
+    m_setDlg->show();
+    m_setDlg->raise();
+    m_setDlg->activateWindow();
+}
+
+void MainWindow::saveSettings()
+{
+    if (!m_setDlg) return;
+    const QString srv = m_setServer->text().trimmed();
+    if (srv.isEmpty()) {
+        m_setTokenState->setText(QStringLiteral("接入地址不能为空，未保存"));
+        QMessageBox::warning(m_setDlg, QStringLiteral("未保存"),
+                             QStringLiteral("「接入地址」不能为空。\n请填 http://<服务器IP>:<端口> 后再点保存。"));
+        m_setServer->setFocus();
+        return;
+    }
+    const int workers = m_setWorkers->value();
+    const int quotaGB = m_setQuota->value();
+    const QString tok = m_setToken->text().trimmed();
+    applyServer();
+    // 立刻固化到本地快照，避免下一次 state 轮询用旧值把刚填的内容冲掉
+    m_lastServer = srv;
+    m_lastWorkers = workers;
+    m_lastQuotaGB = quotaGB;
+    m_settingsFirstRun = false;
+    m_setToken->clear();
+    m_setDlg->hide();
+    addLog("info", QStringLiteral("设置已保存：%1 worker=%2 缓存池=%3GB%4")
+                        .arg(srv).arg(workers).arg(quotaGB)
+                        .arg(tok.isEmpty() ? QStringLiteral("（令牌未改）")
+                                           : QStringLiteral("（令牌已更新）")),
+           QDateTime::currentMSecsSinceEpoch());
 }
 
 void MainWindow::buildSourceTool()
@@ -448,16 +909,75 @@ QWidget *MainWindow::buildRight()
 
 QWidget *MainWindow::buildLog()
 {
+    auto *tools = new QWidget(this);
+    tools->setFixedHeight(32);
+    auto *h = new QHBoxLayout(tools);
+    h->setContentsMargins(0, 0, 0, 0);
+    h->setSpacing(8);
+
+    auto *lbl = new QLabel(QStringLiteral("级别"), tools);
+    lbl->setObjectName("fieldLabel");
+    m_logLevel = new QComboBox(tools);
+    m_logLevel->addItems({QStringLiteral("只看异常"), QStringLiteral("全部"),
+                          QStringLiteral("只看错误"), QStringLiteral("只看 info"),
+                          QStringLiteral("只看 debug")});
+    m_logLevel->setFixedWidth(118);
+    m_logLevel->setToolTip(QStringLiteral("默认只看 warn/error，info 与 debug 仍在缓存里，切到「全部」可回看"));
+
+    m_logFilter = new QLineEdit(tools);
+    m_logFilter->setPlaceholderText(QStringLiteral("关键字过滤：书名 / 书源 / HTTP 码"));
+    m_logFilter->setMinimumHeight(26);
+
+    m_logPause = new QPushButton(QStringLiteral("暂停滚动"), tools);
+    m_logPause->setCheckable(true);
+    m_logPause->setFixedWidth(84);
+    auto *bClear = new QPushButton(QStringLiteral("清空"), tools);
+    bClear->setFixedWidth(60);
+    bClear->setObjectName("danger");
+
+    m_logStat = new QLabel(tools);
+    m_logStat->setObjectName("hint");
+
+    h->addWidget(lbl);
+    h->addWidget(m_logLevel);
+    h->addWidget(m_logFilter, 1);
+    h->addWidget(m_logStat);
+    h->addWidget(m_logPause);
+    h->addWidget(bClear);
+
     m_log = new QPlainTextEdit(this);
     m_log->setObjectName("logView");
     m_log->setReadOnly(true);
     m_log->setMaximumBlockCount(3000);
-    m_log->setFixedHeight(132);
+    m_log->setFixedHeight(150);
     QFont lf("Consolas");
     lf.setPointSize(9);
     m_log->setFont(lf);
 
-    auto *panel = makePanel(QStringLiteral("引擎日志 / 事件流（/api/win/logs，1 秒轮询）"), m_log, this);
+    auto *wrap = new QWidget(this);
+    auto *v = new QVBoxLayout(wrap);
+    v->setContentsMargins(0, 0, 0, 0);
+    v->setSpacing(6);
+    v->addWidget(tools);
+    v->addWidget(m_log, 1);
+
+    connect(m_logLevel, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [this](int) { rebuildLog(); });
+    connect(m_logFilter, &QLineEdit::textChanged, this, [this](const QString &) { rebuildLog(); });
+    connect(m_logPause, &QPushButton::toggled, this, [this](bool on) {
+        m_logPaused = on;
+        m_logPause->setText(on ? QStringLiteral("继续滚动") : QStringLiteral("暂停滚动"));
+    });
+    connect(bClear, &QPushButton::clicked, this, [this] {
+        m_logRecs.clear();
+        if (m_log) m_log->clear();
+        updateLogStat();
+    });
+
+    updateLogStat();
+    auto *panel = makePanel(QStringLiteral("引擎日志 / 事件流（/api/win/logs，1 秒轮询）"), wrap, this);
+    // 工具条 32 + 文本 150 + 间距与外边距 ≈ 216，固定住就不再被外层布局拉出空白
+    panel->setFixedHeight(216);
     return panel;
 }
 
@@ -502,7 +1022,95 @@ QWidget *MainWindow::buildFooter()
                QDateTime::currentMSecsSinceEpoch());
         m_cl->runTest(m_testType->currentText(), doc.object());
     });
+
+    auto *bNb = new QPushButton(QStringLiteral("整本 → md 上传"), w);
+    bNb->setToolTip(QStringLiteral("把 cache/nb 下的整本缓存转成 Markdown 并上传服务端"));
+    h->addWidget(bNb);
+    connect(bNb, &QPushButton::clicked, this, &MainWindow::openNbUpload);
     return w;
+}
+
+// 整本缓存 → md → 上传：列 cache/nb，选一本书转 md（可选上传）
+void MainWindow::openNbUpload()
+{
+    if (!m_nbDlg) {
+        m_nbDlg = new QDialog(this);
+        m_nbDlg->setWindowTitle(QStringLiteral("整本缓存 → Markdown → 上传"));
+        m_nbDlg->resize(760, 420);
+        auto *v = new QVBoxLayout(m_nbDlg);
+        m_nbHint = new QLabel(QStringLiteral("正在读取 cache/nb …\n整本抓取完成后会自动转 md 并上传；此处只用于手动补转。"), m_nbDlg);
+        m_nbHint->setWordWrap(true);
+        v->addWidget(m_nbHint);
+
+        m_nbTable = new QTableWidget(0, 4, m_nbDlg);
+        m_nbTable->setHorizontalHeaderLabels({QStringLiteral("书名"), QStringLiteral("章节"),
+                                              QStringLiteral("字数"), QStringLiteral("大小 / 时间")});
+        m_nbTable->horizontalHeader()->setStretchLastSection(true);
+        m_nbTable->verticalHeader()->setVisible(false);
+        m_nbTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+        m_nbTable->setSelectionMode(QAbstractItemView::SingleSelection);
+        m_nbTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        v->addWidget(m_nbTable, 1);
+
+        auto *h = new QHBoxLayout();
+        auto *bReload = new QPushButton(QStringLiteral("刷新"), m_nbDlg);
+        auto *bLocal = new QPushButton(QStringLiteral("仅转换（不上传）"), m_nbDlg);
+        auto *bUp = new QPushButton(QStringLiteral("转 md（自动上传）"), m_nbDlg);
+        bUp->setObjectName("primary");
+        auto *bClose = new QPushButton(QStringLiteral("关闭"), m_nbDlg);
+        h->addWidget(bReload);
+        h->addStretch(1);
+        h->addWidget(bLocal);
+        h->addWidget(bUp);
+        h->addWidget(bClose);
+        v->addLayout(h);
+
+        connect(bReload, &QPushButton::clicked, this, [this]() { m_cl->listNb(); });
+        connect(bClose, &QPushButton::clicked, m_nbDlg, &QDialog::hide);
+        auto pick = [this]() -> QString {
+            if (!m_nbTable) return QString();
+            int r = m_nbTable->currentRow();
+            if (r < 0) return QString();
+            auto *it = m_nbTable->item(r, 0);
+            return it ? it->data(Qt::UserRole).toString() : QString();
+        };
+        connect(bLocal, &QPushButton::clicked, this, [this, pick]() {
+            const QString f = pick();
+            if (f.isEmpty()) { addLog("warn", QStringLiteral("请先选中一本整本缓存"), QDateTime::currentMSecsSinceEpoch()); return; }
+            addLog("info", QStringLiteral("开始转 md（不上传）：") + f, QDateTime::currentMSecsSinceEpoch());
+            m_cl->uploadNb(f, false);
+        });
+        connect(bUp, &QPushButton::clicked, this, [this, pick]() {
+            const QString f = pick();
+            if (f.isEmpty()) { addLog("warn", QStringLiteral("请先选中一本整本缓存"), QDateTime::currentMSecsSinceEpoch()); return; }
+            addLog("info", QStringLiteral("开始转 md 并上传服务端：") + f, QDateTime::currentMSecsSinceEpoch());
+            m_cl->uploadNb(f, true);
+        });
+    }
+    m_nbDlg->show();
+    m_nbDlg->raise();
+    m_cl->listNb();
+}
+
+void MainWindow::onNbList(const QJsonObject &res)
+{
+    if (!m_nbTable || !m_nbHint) return;
+    QJsonArray items = res.value("items").toArray();
+    m_nbTable->setRowCount(items.size());
+    for (int i = 0; i < items.size(); ++i) {
+        QJsonObject o = items.at(i).toObject();
+        auto *c0 = new QTableWidgetItem(o.value("book").toString());
+        c0->setData(Qt::UserRole, o.value("file").toString());
+        const qint64 mb = (qint64)o.value("size").toDouble();
+        const QDateTime dt = QDateTime::fromMSecsSinceEpoch((qint64)o.value("mtime").toDouble());
+        m_nbTable->setItem(i, 0, c0);
+        m_nbTable->setItem(i, 1, new QTableWidgetItem(QString::number(o.value("chapters").toInt())));
+        m_nbTable->setItem(i, 2, new QTableWidgetItem(QString::number((qint64)o.value("runes").toDouble())));
+        m_nbTable->setItem(i, 3, new QTableWidgetItem(
+            QStringLiteral("%1 MB · %2").arg(QString::number(mb / 1048576.0, 'f', 1), dt.toString("MM-dd HH:mm"))));
+    }
+    m_nbHint->setText(QStringLiteral("目录 %1 · 共 %2 本整本缓存（抓完后自动转 md 并上传）")
+                      .arg(res.value("dir").toString()).arg(items.size()));
 }
 
 void MainWindow::pushToggles()
@@ -527,15 +1135,17 @@ void MainWindow::pushToggles()
 void MainWindow::applyServer()
 {
     QJsonObject patch;
-    if (!m_serverEdit->text().trimmed().isEmpty())
-        patch.insert("server", m_serverEdit->text().trimmed());
-    if (!m_tokenEdit->text().trimmed().isEmpty())
-        patch.insert("token", m_tokenEdit->text().trimmed());
-    patch.insert("workers", m_workers->value());
-    patch.insert("cacheQuotaGB", m_quota->value());
+    if (m_setServer && !m_setServer->text().trimmed().isEmpty())
+        patch.insert("server", m_setServer->text().trimmed());
+    if (m_setToken && !m_setToken->text().trimmed().isEmpty())
+        patch.insert("token", m_setToken->text().trimmed());
+    if (m_setWorkers) patch.insert("workers", m_setWorkers->value());
+    if (m_setQuota) patch.insert("cacheQuotaGB", m_setQuota->value());
     m_cl->applyConfig(patch);
     addLog("info", QStringLiteral("提交服务端配置：%1 worker=%2 缓存池=%3GB")
-                        .arg(m_serverEdit->text().trimmed()).arg(m_workers->value()).arg(m_quota->value()),
+                        .arg(m_setServer ? m_setServer->text().trimmed() : QString())
+                        .arg(m_setWorkers ? m_setWorkers->value() : 0)
+                        .arg(m_setQuota ? m_setQuota->value() : 0),
            QDateTime::currentMSecsSinceEpoch());
 }
 
@@ -561,19 +1171,104 @@ void MainWindow::onState(const QJsonObject &s)
     m_chipDevice->style()->unpolish(m_chipDevice);
     m_chipDevice->style()->polish(m_chipDevice);
 
-    // 服务端
+    // 服务端（4.0.3 起区分「离线」与「需令牌」）
     bool serverOK = stats.value("serverOK").toBool(false);
-    m_chipServer->setText((serverOK ? QStringLiteral("● 服务端 在线") : QStringLiteral("● 服务端 离线")));
-    m_chipServer->setProperty("online", serverOK);
+    QString auth = stats.value("serverAuth").toString();
+    QString chipText;
+    bool chipOnline = serverOK;
+    if (serverOK) {
+        chipText = QStringLiteral("● 服务端 在线");
+    } else if (auth == QStringLiteral("needLogin")) {
+        chipText = QStringLiteral("● 服务端 需令牌");
+    } else if (auth == QStringLiteral("lanOnly")) {
+        chipText = QStringLiteral("● 服务端 仅限局域网");
+    } else {
+        chipText = QStringLiteral("● 服务端 离线");
+    }
+    m_chipServer->setText(chipText);
+    m_chipServer->setProperty("online", chipOnline);
+    m_chipServer->setToolTip(serverOK ? QStringLiteral("已通过令牌校验")
+                                      : (auth.isEmpty() ? QStringLiteral("连不上服务端")
+                                                        : QStringLiteral("服务端鉴权失败：请在「服务端接入」填访问令牌")));
     m_chipServer->style()->unpolish(m_chipServer);
     m_chipServer->style()->polish(m_chipServer);
-    if (!m_serverEdit->hasFocus() && !m_serverEdit->isModified())
-        m_serverEdit->setText(cfg.value("server").toString());
-    if (m_workers->value() != cfg.value("workers").toInt(3) && !m_workers->hasFocus())
-        m_workers->setValue(cfg.value("workers").toInt(3));
-    int quota = cfg.value("cacheQuotaGB").toInt(32);
-    if (m_quota && m_quota->value() != quota && !m_quota->hasFocus())
-        m_quota->setValue(quota);
+
+    // 配置快照（设置窗/首次配置用）
+    m_lastServer = cfg.value("server").toString();
+    m_tokenSet = cfg.value("tokenSet").toBool(false);
+    m_lastWorkers = cfg.value("workers").toInt(3);
+    m_lastQuotaGB = cfg.value("cacheQuotaGB").toInt(32);
+    QJsonObject engObj = s.value("engine").toObject();
+    m_lastUsedMB = engObj.value("cacheUsedMB").toInt();
+    m_lastFreeMB = engObj.value("cacheFreeMB").toInt();
+
+    // 首次启动：未配置接入地址或未设令牌 → 自动弹设置窗，保存后消失
+    if (!m_firstRunChecked && engObj.contains("version")) {
+        m_firstRunChecked = true;
+        if (m_lastServer.trimmed().isEmpty() || !m_tokenSet) {
+            m_settingsFirstRun = true;
+            addLog("warn", QStringLiteral("首次启动：接入地址或令牌未配置，弹出设置窗"), QDateTime::currentMSecsSinceEpoch());
+            QTimer::singleShot(300, this, [this]() { openSettings(); });
+        }
+    }
+
+    // 逐本进度条
+    syncProgress(s.value("progress").toArray());
+
+    // 墓碑巡逻状态
+    if (s.contains("tombstone")) syncTombstone(s.value("tombstone").toObject());
+
+    // 设置窗可见时刷新缓存/空间/版本
+    if (m_setDlg && m_setDlg->isVisible()) {
+        QJsonObject nb = s.value("cache").toObject().value("nb").toObject();
+        QJsonObject md = s.value("cache").toObject().value("md").toObject();
+        const int nbCount = nb.value("count").toInt();
+        const double nbBytes = nb.value("bytes").toDouble();
+        const int mdCount = md.value("count").toInt();
+        const double mdBytes = md.value("bytes").toDouble();
+        m_setNbCount->setText(QStringLiteral("%1 本 · %2 GB（上限 %3 GB）")
+                                  .arg(nbCount).arg(nbBytes / 1073741824.0, 0, 'f', 2)
+                                  .arg(nb.value("quotaGB").toInt()));
+        m_setMdCount->setText(QStringLiteral("%1 本 · %2 MB").arg(mdCount).arg(mdBytes / 1048576.0, 0, 'f', 1));
+        const int used = m_lastUsedMB, freeMb = m_lastFreeMB;
+        const int pct = (used + freeMb) > 0 ? int((qint64)used * 100 / (used + freeMb)) : 0;
+        m_setSpaceBar->setValue(pct);
+        m_setSpace->setText(QStringLiteral("缓存目录已用 %1 MB（%2%）/ 磁盘剩余 %3 MB · 目录 %4")
+                                .arg(used).arg(pct).arg(freeMb).arg(engObj.value("cacheDir").toString()));
+        m_setVersion->setText(QStringLiteral("引擎 %1 · 界面 Qt %2")
+                                  .arg(engObj.value("version").toString(), QString::fromLatin1(qVersion())));
+        // 输入框只在设置窗未打开时回写：开着窗时以用户正在输入的内容为准，避免每帧被 state 冲掉
+        if (!m_setDlg || !m_setDlg->isVisible()) {
+            if (!m_setServer->hasFocus() && m_setServer->text().trimmed() != m_lastServer)
+                m_setServer->setText(m_lastServer);
+            if (!m_setWorkers->hasFocus() && m_setWorkers->value() != m_lastWorkers) m_setWorkers->setValue(m_lastWorkers);
+            if (!m_setQuota->hasFocus() && m_setQuota->value() != m_lastQuotaGB) m_setQuota->setValue(m_lastQuotaGB);
+        }
+        if (m_setTokenState->text().contains(QStringLiteral("未保存")) == false)
+            m_setTokenState->setText(m_tokenSet ? QStringLiteral("已设置（留空不改）")
+                                                : QStringLiteral("未设置 · wan 模式下任务会 401"));
+
+        // 本地书源 / 净化规则 / 订阅（软件内置功能，全走本机文件）
+        QJsonObject loc = s.value("local").toObject();
+        QJsonObject lsrc = loc.value("sources").toObject();
+        QJsonObject lcus = loc.value("customSources").toObject();
+        QJsonObject lrep = loc.value("replace").toObject();
+        QJsonObject lfee = loc.value("feeds").toObject();
+        m_locDir = loc.value("dataDir").toString();
+        m_locSources = lsrc.value("path").toString();
+        m_locRule = lrep.value("path").toString();
+        m_locFeed = lfee.value("path").toString();
+        const int srcTotal = s.value("sources").toObject().value("count").toInt();
+        m_setSrcInfo->setText(QStringLiteral("书源：本机合并 %1 条（服务端副本 %2 条 / 自建 %3 条）· %4")
+                                  .arg(srcTotal).arg(lsrc.value("count").toInt()).arg(lcus.value("count").toInt())
+                                  .arg(m_locSources));
+        m_setRuleInfo->setText(lrep.value("exists").toBool()
+            ? QStringLiteral("净化规则：%1 条 · %2（.nb→md 输出时逐条应用）").arg(lrep.value("count").toInt()).arg(m_locRule)
+            : QStringLiteral("净化规则：未导入（点上方按钮选择 exportReplaceRule.json）"));
+        m_setFeedInfo->setText(lfee.value("exists").toBool()
+            ? QStringLiteral("订阅：%1 条 · %2").arg(lfee.value("count").toInt()).arg(m_locFeed)
+            : QStringLiteral("订阅：未导入（点上方按钮选择订阅 JSON）"));
+    }
 
     // 运行时长
     m_uptime->setText(QStringLiteral("运行 ") + fmtDuration((qint64)stats.value("uptimeSec").toDouble()));
@@ -674,30 +1369,11 @@ void MainWindow::onState(const QJsonObject &s)
         m_tasks->setItem(i, 4, r);
     }
 
-    // 书源
+    // 书源（左栏仅保留顶栏计数，管理入口在「设置」里）
     int count = src.value("count").toInt();
     qint64 syncedAt = (qint64)src.value("syncedAt").toDouble();
     QString when = syncedAt > 0 ? QDateTime::fromMSecsSinceEpoch(syncedAt).toString("HH:mm") : "--";
     m_chipSource->setText(QStringLiteral("书源 %1 条").arg(count));
-    QJsonArray items = src.value("items").toArray();
-    // 只在条数或同步时间变化时重建列表，避免每秒重刷上千行
-    if (count != m_srcCountShown || syncedAt != m_srcSyncShown) {
-        m_srcCountShown = count;
-        m_srcSyncShown = syncedAt;
-        m_sourceList->clear();
-        if (items.isEmpty()) {
-            auto *it = new QListWidgetItem(QStringLiteral("（暂无书源 · 点右上「同步书源」从服务端 /api/m/sources.json 拉取）"));
-            it->setForeground(QColor(94, 108, 132));
-            m_sourceList->addItem(it);
-        }
-        for (const QJsonValue &v : items) {
-            QJsonObject o = v.toObject();
-            QString rules;
-            for (const QJsonValue &r : o.value("rules").toArray()) rules += r.toString() + " ";
-            m_sourceList->addItem(QStringLiteral("%1  ·  %2  [%3]")
-                                      .arg(o.value("name").toString(), o.value("group").toString(), rules.trimmed()));
-        }
-    }
 
     m_footer->setText(QStringLiteral("API http://127.0.0.1:8790/api/win/state · 引擎 %1 · 设备 %2 · 书源 %3 条（%4 同步）· 缓存 %5 MB / 余 %6 MB")
                           .arg(eng.value("version").toString(), devId)
@@ -783,17 +1459,75 @@ void MainWindow::onNotice(const QString &text, bool isError)
 void MainWindow::addLog(const QString &level, const QString &msg, qint64 atMs)
 {
     if (!m_log) return;
-    QColor c(150, 162, 184);
-    if (level == "debug") c = QColor(110, 122, 142);
-    else if (level == "info") c = QColor(196, 208, 224);
-    else if (level == "warn") c = AMBER;
-    else if (level == "error") c = RED;
+    LogRec r;
+    r.level = level;
+    r.msg = msg;
+    r.at = atMs;
+    m_logRecs.append(r);
+    if (m_logRecs.size() > 800) m_logRecs.remove(0, m_logRecs.size() - 800);
+    updateLogStat();
+    if (!logPass(r)) return;
+    appendLogLine(r);
+}
 
-    QString ts = QDateTime::fromMSecsSinceEpoch(atMs).toString("HH:mm:ss");
+bool MainWindow::logPass(const LogRec &r) const
+{
+    int mode = m_logLevel ? m_logLevel->currentIndex() : 1;
+    bool ok = true;
+    switch (mode) {
+    case 0: ok = (r.level == "warn" || r.level == "error"); break;
+    case 1: ok = true; break;
+    case 2: ok = (r.level == "error"); break;
+    case 3: ok = (r.level == "info"); break;
+    case 4: ok = (r.level == "debug"); break;
+    default: break;
+    }
+    if (!ok) return false;
+    const QString k = m_logFilter ? m_logFilter->text().trimmed() : QString();
+    if (!k.isEmpty() && !r.msg.contains(k, Qt::CaseInsensitive)) return false;
+    return true;
+}
+
+void MainWindow::appendLogLine(const LogRec &r)
+{
+    if (!m_log) return;
+    QColor c(150, 162, 184);
+    if (r.level == "debug") c = QColor(110, 122, 142);
+    else if (r.level == "info") c = QColor(196, 208, 224);
+    else if (r.level == "warn") c = AMBER;
+    else if (r.level == "error") c = RED;
+
+    QString ts = QDateTime::fromMSecsSinceEpoch(r.at).toString("HH:mm:ss");
     QTextCharFormat fmt;
     fmt.setForeground(c);
     QTextCursor cur(m_log->document());
     cur.movePosition(QTextCursor::End);
-    cur.insertText(QStringLiteral("[%1] %2\n").arg(ts, msg), fmt);
-    m_log->verticalScrollBar()->setValue(m_log->verticalScrollBar()->maximum());
+    cur.insertText(QStringLiteral("[%1] %2\n").arg(ts, r.msg), fmt);
+    if (!m_logPaused)
+        m_log->verticalScrollBar()->setValue(m_log->verticalScrollBar()->maximum());
 }
+
+void MainWindow::rebuildLog()
+{
+    if (!m_log) return;
+    m_log->clear();
+    for (const LogRec &r : m_logRecs)
+        if (logPass(r)) appendLogLine(r);
+    if (!m_logPaused)
+        m_log->verticalScrollBar()->setValue(m_log->verticalScrollBar()->maximum());
+    updateLogStat();
+}
+
+void MainWindow::updateLogStat()
+{
+    if (!m_logStat) return;
+    int w = 0, e = 0, shown = 0;
+    for (const LogRec &r : m_logRecs) {
+        if (r.level == "warn") w++;
+        else if (r.level == "error") e++;
+        if (logPass(r)) shown++;
+    }
+    m_logStat->setText(QStringLiteral("warn %1 · error %2 · 显示 %3/%4")
+                           .arg(w).arg(e).arg(shown).arg(m_logRecs.size()));
+}
+

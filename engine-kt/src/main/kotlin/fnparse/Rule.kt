@@ -97,6 +97,18 @@ class AnalyzeRuleLite(private val engine: Engine?, private val source: BookSourc
         }
         while (i < ruleStr.length) {
             val c = ruleStr[i]
+            // Legado 的 <js>…</js> 内联块：位置任意（class.book_list@tag.li<js>…</js> 这种也常见）
+            if (ruleStr.regionMatches(i, "<js>", 0, 4, true)) {
+                flush()
+                val end = ruleStr.indexOf("</js>", i + 4, ignoreCase = true)
+                if (end < 0) {
+                    out.add(Step(Mode.Js, ruleStr.substring(i + 4).trim()))
+                    return out
+                }
+                out.add(Step(Mode.Js, ruleStr.substring(i + 4, end).trim()))
+                i = end + 5
+                continue
+            }
             if (c == '@' && i + 1 < ruleStr.length) {
                 val rest = ruleStr.substring(i + 1).lowercase()
                 when {
@@ -163,14 +175,17 @@ class AnalyzeRuleLite(private val engine: Engine?, private val source: BookSourc
         if (step.rule.isEmpty()) return input ?: ""
         return when (step.mode) {
             Mode.Js -> evalJs(prepareJs(step.rule, input), input)
-            Mode.Json -> if (listMode) jsonOf(input ?: "").getStringList(step.rule)
-            else jsonOf(input ?: "").getString(step.rule) ?: ""
-            Mode.XPath -> if (listMode) xpathOf(input ?: "").getStringList(step.rule)
-            else xpathOf(input ?: "").getString(step.rule) ?: ""
+            Mode.Json -> if (listMode) runCatching { jsonOf(input ?: "").getStringList(step.rule) }
+                .getOrNull() ?: emptyList<String>()
+            else runCatching { jsonOf(input ?: "").getString(step.rule) }.getOrNull() ?: ""
+            Mode.XPath -> if (listMode) runCatching { xpathOf(input ?: "").getStringList(step.rule) }
+                .getOrNull() ?: emptyList<String>()
+            else runCatching { xpathOf(input ?: "").getString(step.rule) }.getOrNull() ?: ""
             Mode.Default -> {
-                if (listMode) jsoupOf(input ?: "").getStringList(step.rule)
-                else if (isUrl) jsoupOf(input ?: "").getString0(step.rule)
-                else jsoupOf(input ?: "").getString(step.rule) ?: ""
+                if (listMode) runCatching { jsoupOf(input ?: "").getStringList(step.rule) }
+                    .getOrNull() ?: emptyList<String>()
+                else if (isUrl) runCatching { jsoupOf(input ?: "").getString0(step.rule) }.getOrNull() ?: ""
+                else runCatching { jsoupOf(input ?: "").getString(step.rule) }.getOrNull() ?: ""
             }
         }
     }
@@ -269,7 +284,8 @@ class AnalyzeRuleLite(private val engine: Engine?, private val source: BookSourc
                 Mode.Js -> evalJs(step.rule, result)
                 Mode.Json -> runCatching { jsonOf(result ?: "").getList(step.rule) }.getOrNull() ?: emptyList<Any>()
                 Mode.XPath -> runCatching { xpathOf(result ?: "").getElements(step.rule) }.getOrNull() ?: emptyList<Any>()
-                Mode.Default -> jsoupOf(result ?: "").getElements(step.rule)
+                Mode.Default -> runCatching { jsoupOf(result ?: "").getElements(step.rule) }.getOrNull()
+                    ?: emptyList<Any>()
             }
         }
         return when (val r = result) {
@@ -318,7 +334,7 @@ class AnalyzeRuleLite(private val engine: Engine?, private val source: BookSourc
             if (last == null || now - last > 60_000L) {
                 if (jsFailAt.size > 500) jsFailAt.clear()
                 jsFailAt[key] = now
-                engine?.log?.warn("[js] 规则执行失败：${e.message}（${js.take(80).replace('\n', ' ')}）")
+                engine?.log?.debug("[js] 规则执行失败：${e.message}（${js.take(80).replace('\n', ' ')}）")
             }
             return ""
         } finally {
@@ -495,7 +511,10 @@ class AnalyzeRuleLite(private val engine: Engine?, private val source: BookSourc
                 val txt = runCatching { String(raw, java.nio.charset.Charset.forName(cs)) }.getOrElse { String(raw, Charsets.UTF_8) }
                 return HttpOut(finalUrl, txt, null)
             } catch (e: Exception) {
-                rule.engine?.log?.warn("[js] ajax 失败：${e.message}")
+                // 空地址/无协议的 ajax 是书源自身的写法问题，不必每轮刷一条 warn
+                val u2 = url.trim()
+                if (u2.isNotEmpty() && (u2.startsWith("http://") || u2.startsWith("https://") || u2.startsWith("//")))
+                    rule.engine?.log?.debug("[js] ajax 失败：${e.message}（$u2）")
                 return null
             } finally {
                 if (!ok) conn?.disconnect()

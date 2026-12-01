@@ -31,6 +31,16 @@ public:
     void addNetworkSource(const QString &url);
     void testAllSources(const QString &key, int concurrency);
     void removeCustomSource(const QString &url);
+    void listNb();
+    void uploadNb(const QString &file, bool upload);
+
+    // 本地导入：sources=书源 JSON，replace=净化规则，feeds=订阅
+    void importLocalFile(const QString &kind, const QString &jsonText);
+    void localClear(const QString &kind);
+
+    // 墓碑：action = add / remove / patrol / enable / disable / interval
+    void tombstoneAction(const QString &action, const QString &url = QString(),
+                         const QString &name = QString());
 
 signals:
     void stateReady(const QJsonObject &state);
@@ -38,6 +48,7 @@ signals:
     void notice(const QString &text, bool isError);
     void engineUp(bool up);
     void sourceResult(const QJsonObject &res);
+    void nbListReady(const QJsonObject &res);
 
 private:
     void post(const QString &path, const QJsonObject &body, const QString &tag);
@@ -47,6 +58,7 @@ private:
     QJsonObject parseObj(const QByteArray &data) const;
 
     QString m_base = "http://127.0.0.1:8790";
+    QString m_server;   // 引擎配置里的服务端地址，来自 /api/win/state
     QString m_enginePath;
     QProcess *m_proc = nullptr;
     QNetworkAccessManager *m_nam = nullptr;
