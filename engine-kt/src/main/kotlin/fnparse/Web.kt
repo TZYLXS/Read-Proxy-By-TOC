@@ -375,6 +375,76 @@ class WebBook(private val engine: Engine) {
         )
     }
 
+    /**
+ * 目录页顶部「最新章节」通常是正文末尾若干章的倒序重复（唐三、笔趣阁一类站点常见），
+ * 规则会把这两段一起抓进来，拼起来就成「前段倒序 + 后段正序」。
+ * 这里识别「前 k 条 == 末尾 k 条的倒序」并砍掉前缀，恢复成单一正序目录。
+ */
+private fun stripReversedHead(list: List<Chapter>): List<Chapter> {
+    if (list.size < 5) return list
+    val maxK = minOf(list.size / 3, 300)
+    var best = 0
+    var k = 1
+    while (k <= maxK) {
+        var same = true
+        var i = 0
+        while (i < k) {
+            if (list[i].url != list[list.size - 1 - i].url) { same = false; break }
+            i++
+        }
+        if (same) { best = k; k++ } else if (best == 0 && k > 4) break else break
+    }
+    return if (best >= 3) list.subList(best, list.size) else list
+}
+
+/** 从「第5322章 / 第五千三百三十二章」里取出章节序号，取不到返回 0 */
+private fun chapterNo(title: String): Int {
+    val m = Regex("第\\s*([0-9一二三四五六七八九十百千两零]+)\\s*[章节回话]").find(title) ?: return 0
+    val t = m.groupValues[1]
+    if (t.length > 9) return 0
+    if (t.all { it.isDigit() }) return t.toIntOrNull() ?: 0
+    var res = 0
+    var num = 0
+    for (ch in t) {
+        val d = when (ch) {
+            '零' -> 0; '一' -> 1; '二', '两' -> 2; '三' -> 3; '四' -> 4
+            '五' -> 5; '六' -> 6; '七' -> 7; '八' -> 8; '九' -> 9; else -> -1
+        }
+        if (d >= 0) { num = num * 10 + d; continue }
+        val unit = when (ch) { '十' -> 10; '百' -> 100; '千' -> 1000; else -> 0 }
+        if (unit == 0) return 0
+        if (num == 0) num = 1
+        res += num * unit
+        num = 0
+    }
+    return res + num
+}
+
+/**
+ * 目录顺序归一：站点常把「最新章节」（倒序）和「正文卷」（正序）一起抓进来，
+ * 去重后就是「前段倒序 + 后段正序」。标题里能认出章节号时直接按序号升序稳定排序，
+ * 认不出（纯标题目录）就退回「砍掉与末尾成反序的前缀」。
+ */
+private fun normalizeOrder(list: List<Chapter>, name: String = "", engine: Engine? = null): List<Chapter> {
+    if (list.size < 5) return list
+        val nos = list.map { chapterNo(it.title) }
+        val valid = nos.count { it > 0 }
+        var breaks = 0
+        for (i in 1 until nos.size) if (nos[i] <= nos[i - 1]) breaks++
+        if (valid < nos.size * 8 / 10) {
+            val cut = stripReversedHead(list)
+            if (cut.size != list.size) engine?.log?.info("[toc] 《$name》章号识别不足，前缀裁剪：${list.size} → ${cut.size} 条")
+            return cut
+        }
+        // 整体倒序（首章号大于末章号）或逆序断点过多都重排；只看断点会漏掉
+        // “头部 50 条最新章节倒序 + 正文卷正序”这种局部反序（断点占比不到 5%）
+        val descendingOverall = nos.first() > nos.last()
+        if (!descendingOverall && breaks <= nos.size / 20) return list
+        val sorted = list.indices.sortedWith(compareBy({ nos[it] }, { it })).map { list[it] }
+        engine?.log?.info("[toc] 《$name》已按章号重排：${list.size} 条，${list.first().title} → ${sorted.first().title}")
+        return sorted
+}
+
     fun toc(src: BookSource, bookUrl: String, tocUrl: String?, name: String): Pair<List<Chapter>, Boolean> {
         val r = src.ruleToc ?: throw IllegalStateException("书源未配置 ruleToc")
         val listRule = r.chapterList
@@ -418,7 +488,7 @@ class WebBook(private val engine: Engine) {
         if (reverse) chapters.reverse()
         val dedup = LinkedHashMap<String, Chapter>()
         for (c in chapters) dedup.putIfAbsent(c.url, c)
-        var list = dedup.values.toList()
+        var list = normalizeOrder(dedup.values.toList(), name, engine)
         // 去噪：目录里常混入书籍详情页自身（标题为空、URL 就是 bookUrl），该页没有正文，
         // 会让整本抓取永远缺一章、断点无限续抓（faloo 的这条即如此）；其次是标题等于书名的封面条目
         if (list.size > 1) {
