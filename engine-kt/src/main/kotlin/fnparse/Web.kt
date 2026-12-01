@@ -35,7 +35,7 @@ data class ContentResult(val title: String, val paragraphs: List<String>, val ru
  */
 class Fetcher(private val log: Logger) {
 
-    fun fetch(rawUrl: String, methodOverride: String? = null, bodyOverride: String? = null, charsetOverride: String? = null, depth: Int = 0): Page {
+    fun fetch(rawUrl: String, methodOverride: String? = null, bodyOverride: String? = null, charsetOverride: String? = null, depth: Int = 0, insecure: Boolean = false): Page {
         val (url, opts) = splitUrlOpts(rawUrl)
         // 书源里 method 常写成小写 post/get，HttpURLConnection 会抛 Invalid HTTP method
         val method = (methodOverride ?: opts["method"] ?: "GET").trim().uppercase()
@@ -60,6 +60,10 @@ class Fetcher(private val log: Logger) {
         var reuseConn = false
         try {
             conn = URL(url).openConnection() as HttpURLConnection
+            if (insecure && conn is javax.net.ssl.HttpsURLConnection) {
+                conn.sslSocketFactory = INSECURE_SSL
+                conn.hostnameVerifier = javax.net.ssl.HostnameVerifier { _, _ -> true }
+            }
             conn.instanceFollowRedirects = true
             conn.connectTimeout = 15000
             conn.readTimeout = 25000
@@ -74,14 +78,14 @@ class Fetcher(private val log: Logger) {
             if ((code == 403 || code == 429) && depth == 0) {
                 runCatching { conn.disconnect() }
                 runCatching { Thread.sleep(320L) }
-                return fetch(url, methodOverride, bodyOverride, charsetOverride, depth + 1)
+                return fetch(url, methodOverride, bodyOverride, charsetOverride, depth + 1, insecure)
             }
             // HttpURLConnection 不跟 http→https 跨协议/跨主机跳转（大量老书源域名已换），手动跟最多 4 跳
             if (code in 300..399 && depth < 4) {
                 val loc = conn.getHeaderField("Location") ?: conn.getHeaderField("location")
                 if (!loc.isNullOrBlank()) {
                     val next = runCatching { URL(URL(url), loc.trim()).toString() }.getOrDefault(loc.trim())
-                    return fetch(next, methodOverride, bodyOverride, charsetOverride, depth + 1)
+                    return fetch(next, methodOverride, bodyOverride, charsetOverride, depth + 1, insecure)
                 }
             }
             val stream: InputStream = if (code >= 400) conn.errorStream ?: ByteArray(0).inputStream() else conn.inputStream
@@ -112,6 +116,16 @@ class Fetcher(private val log: Logger) {
             // 同一站点连续抓取可省掉 DNS+TCP+TLS（实测约 0.5s/次）
             reuseConn = true
         } catch (e: Exception) {
+            // 大量老书源用的是过期/自签证书，PKIX 校验必挂；按宽松模式重试一次（与 Legado 一致）
+            val m = ((e.message ?: "") + " " + (e.cause?.message ?: ""))
+            val certIssue = e is javax.net.ssl.SSLException || m.contains("PKIX") ||
+                m.contains("certification path") || m.contains("certificate_unknown")
+            if (certIssue && !insecure && url.startsWith("https", ignoreCase = true)) {
+                log.warn("TLS 证书校验失败，宽松模式重试 ${url.take(80)}：${m.take(100)}")
+                runCatching { conn?.disconnect() }
+                reuseConn = false
+                return fetch(url, methodOverride, bodyOverride, charsetOverride, depth + 1, insecure = true)
+            }
             throw e
         } finally {
             if (!reuseConn) conn?.disconnect()
@@ -165,6 +179,18 @@ class Fetcher(private val log: Logger) {
         }
         return url to opts
     }
+}
+
+/** 宽松 TLS：只用于证书校验失败后的重试（老书源大量用过期/自签证书） */
+private val INSECURE_SSL: javax.net.ssl.SSLSocketFactory by lazy {
+    val tm = object : javax.net.ssl.X509TrustManager {
+        override fun checkClientTrusted(chain: Array<out java.security.cert.X509Certificate>?, authType: String?) {}
+        override fun checkServerTrusted(chain: Array<out java.security.cert.X509Certificate>?, authType: String?) {}
+        override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = arrayOf()
+    }
+    val ctx = javax.net.ssl.SSLContext.getInstance("TLS")
+    ctx.init(null, arrayOf<javax.net.ssl.TrustManager>(tm), java.security.SecureRandom())
+    ctx.socketFactory
 }
 
 fun InputStream.readAllBytesCompat(): ByteArray {
