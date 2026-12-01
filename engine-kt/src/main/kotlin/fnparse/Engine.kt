@@ -619,9 +619,33 @@ class Engine(val cfgPath: File, @Volatile var cfg: Config, val dataDir: File) {
                 val bookUrl = p.get("bookUrl")?.asString ?: ""
                 val tocUrl = p.get("tocUrl")?.asString ?: ""
                 val name = p.get("name")?.asString ?: ""
-                val src = requireSource(sourceUrl)
-                val (chapters, hit) = web.toc(src, bookUrl, tocUrl, name)
-                afterToc(src, bookUrl, name, chapters, tocUrl)
+                var srcMain = runCatching { requireSource(sourceUrl) }.getOrNull()
+                    ?: this.src.find(bookUrl)
+                    ?: throw IllegalStateException("未找到书源：${sourceUrl.ifBlank { "payload.source 为空，bookUrl（$bookUrl）也匹配不到书源" }}")
+                var chapters: List<Chapter> = emptyList()
+                var hit = false
+                var firstErr: Throwable? = null
+                runCatching { web.toc(srcMain, bookUrl, tocUrl, name) }
+                    .onSuccess { chapters = it.first; hit = it.second }
+                    .onFailure { firstErr = it }
+                // 换源/换域名后 book.source 与 bookUrl 可能不同源，主源规则必然不命中：
+                // 按 bookUrl 的域名再找一次源兜底，别让 TOC 直接判失败
+                if (chapters.isEmpty()) {
+                    val alt = runCatching { this.src.find(bookUrl) }.getOrNull()
+                    if (alt != null && alt.bookSourceUrl != srcMain.bookSourceUrl) {
+                        val second = runCatching { web.toc(alt, bookUrl, tocUrl, name) }.getOrNull()
+                        if (!second?.first.isNullOrEmpty()) {
+                            log.info("[toc]《$name》主源「${srcMain.bookSourceName}」未命中，按 bookUrl 改用「${alt.bookSourceName}」成功")
+                            chapters = second!!.first
+                            hit = second.second
+                            srcMain = alt
+                        } else {
+                            log.info("[toc]《$name》主源「${srcMain.bookSourceName}」与兜底源「${alt.bookSourceName}」都没命中")
+                        }
+                    }
+                }
+                if (chapters.isEmpty()) throw (firstErr ?: IllegalStateException("目录规则未命中（${srcMain.bookSourceName}）"))
+                afterToc(srcMain, bookUrl, name, chapters, tocUrl)
                 mapOf(
                     "chapters" to chapters.map { mapOf("title" to it.title, "url" to it.url) },
                     "normalized" to true, "ruleHit" to hit, "total" to chapters.size
@@ -631,7 +655,9 @@ class Engine(val cfgPath: File, @Volatile var cfg: Config, val dataDir: File) {
                 val chapterUrl = p.get("chapterUrl")?.asString ?: ""
                 val bookUrl = p.get("bookUrl")?.asString ?: ""
                 val title = p.get("title")?.asString ?: ""
-                val src = requireSource(sourceUrl)
+                val src = runCatching { requireSource(sourceUrl) }.getOrNull()
+                    ?: this.src.find(chapterUrl) ?: this.src.find(bookUrl)
+                    ?: throw IllegalStateException("未找到书源：${sourceUrl.ifBlank { "payload.source 为空，chapterUrl 也匹配不到书源" }}")
                 val res = web.content(src, chapterUrl, bookUrl, title)
                 mapOf(
                     "title" to res.title, "paragraphs" to res.paragraphs,

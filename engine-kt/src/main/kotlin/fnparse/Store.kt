@@ -11,6 +11,14 @@ import java.util.zip.GZIPOutputStream
 
 // ---------------- 书源仓库：服务端同步 + 自定义（只出不被顶） ----------------
 
+/** 站点主体：www.xtangsanshu.info 与 www.xtangsanshu.com 都归到 xtangsanshu */
+private fun siteKey(host: String?): String {
+    if (host.isNullOrBlank()) return ""
+    val h = host.lowercase().removePrefix("www.").trim('.')
+    val parts = h.split('.')
+    return if (parts.size >= 2) parts[parts.size - 2] else h
+}
+
 class SourceStore(private val dir: File, private val log: Logger) {
     private val lock = Any()
     private val serverPath = File(dir, "sources.json")
@@ -140,6 +148,13 @@ class SourceStore(private val dir: File, private val log: Logger) {
         val u = runCatching { java.net.URI(k) }.getOrNull()
         if (u?.host != null) {
             byUrl.entries.firstOrNull { (key, _) -> key.contains(u.host) }?.let { return it.value }
+            // 同一站点换过顶级域（xtangsanshu.info / xtangsanshu.com）时按站点主体再兜一层
+            val hk = siteKey(u.host)
+            if (hk.isNotEmpty() && hk.any { it.isLetter() }) {
+                byUrl.entries.firstOrNull { (key, _) ->
+                    siteKey(runCatching { java.net.URI(key).host }.getOrNull()) == hk
+                }?.let { return it.value }
+            }
         } else {
             // 只给了裸域名（www.xxx.com）时也按 host 匹配，避免报“未找到书源”
             val host = k.trim().removeSuffix("/")
