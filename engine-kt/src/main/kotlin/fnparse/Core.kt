@@ -17,7 +17,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
-val VERSION = "1.3.5-win64-kt"
+val VERSION = "1.3.6-win64-kt"
 val GSON: Gson = GsonBuilder().disableHtmlEscaping().serializeNulls().create()
 
 fun nowMs() = System.currentTimeMillis()
