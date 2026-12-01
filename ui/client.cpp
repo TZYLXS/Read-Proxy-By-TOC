@@ -88,7 +88,7 @@ void EngineClient::spawnEngine()
     connect(m_proc, &QProcess::finished, this, [this](int code, QProcess::ExitStatus) {
         m_up = false;
         m_poll.stop();
-        emit notice(QStringLiteral("引擎进程退出，code=%1").arg(code), true);
+        emit notice(QStringLiteral("引擎进程已退出（code=%1），1 秒后回探是否已有实例在跑；升级或重启部署时出现属正常").arg(code), true);
         // 引擎可能因“已有实例”直接退出且 0 码：回探健康端点，活着就复用
         QTimer::singleShot(1000, this, [this]() {
             QNetworkRequest req(QUrl(m_base + "/healthz"));
